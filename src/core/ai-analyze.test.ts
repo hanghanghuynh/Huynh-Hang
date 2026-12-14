@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { AI_DISCLAIMER, type AIAnalysisRequestPayload } from "../../src/types/investment";
-import { computeSignalHash, enforceGuardrails, listMissing } from "./ai-analyze";
+import { AI_DISCLAIMER, type AIAnalysisRequestPayload } from "../types/investment";
+import { computeSignalHash, enforceGuardrails, listMissing } from "../../netlify/functions/ai-analyze";
 
 const payload = (o: Partial<AIAnalysisRequestPayload> = {}): AIAnalysisRequestPayload => ({
   ticker: "HPG", strategy: "SWING", asset_type: "STOCK", rule_status: "RED",
@@ -28,7 +28,7 @@ describe("ai guardrails", () => {
     expect(r.missing_data_notes).toMatch(/FA/);
   });
   it("listMissing liệt kê trường null", () => {
-    expect(listMissing(payload())).toEqual(expect.arrayContaining(["TA: rsi14".replace("rsi14", "macd"), "Toàn bộ dữ liệu cơ bản (FA)", "Tin tức liên quan"]));
+    expect(listMissing(payload())).toEqual(expect.arrayContaining(["TA: macd", "Toàn bộ dữ liệu cơ bản (FA)", "Tin tức liên quan"]));
   });
   it("signal_hash ổn định khi giá đổi, đổi khi tín hiệu đổi", () => {
     const a = computeSignalHash(payload());
