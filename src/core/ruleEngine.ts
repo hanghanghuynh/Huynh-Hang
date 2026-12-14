@@ -2,17 +2,33 @@
  * Rule Engine — logic định lượng thuần (pure functions, không side-effect, không I/O).
  * Mọi phép tính tài chính của ứng dụng nằm ở đây. AI KHÔNG được tính toán hay ghi đè kết quả.
  */
+import { rsiSeries, smaSeries } from "./indicators";
 import type {
+  ActionItem,
+  AdjustmentKind,
   AlertItem,
   AllocationRow,
   AppConfig,
+  AveragingScenario,
+  Candle,
   Evaluation,
   Fundamentals,
   MarketData,
+  MarketRegime,
+  MorningBrief,
   NavPoint,
+  NewsItem,
   Position,
   PositionSizeResult,
+  RadarPick,
+  ScreenerRow,
+  Sentiment,
   StatusColor,
+  Strategy,
+  TaSignal,
+  TaSignalType,
+  TakeProfitScenario,
+  TradePlan,
   Transaction,
   WatchEvaluation,
   WatchItem,
@@ -20,11 +36,13 @@ import type {
 
 /** Ngưỡng định lượng (có thể chỉnh tại một nơi). */
 export const THRESHOLDS = {
-  swingHardStopPct: -7, // không có stop_loss => lỗ <= -7% vẫn RED
+  swingHardStopPct: -8, // Lướt sóng: lỗ >= 8% => RED (kể cả khi chưa thủng stop_loss)
   nearStopPct: 3, // cách stop-loss <= 3% => ORANGE
   rsiOverbought: 75,
   ltMinCfoToProfit: 0.8, // CFO/LNST < 0.8 => gãy FA => RED
   ltMinRoe: 10,
+  ltCriticalRoe: 7, // ROE < 7% => suy giảm mạnh => RED (tích sản)
+  ltCriticalDebt: 3, // Nợ/VCSH > 3 => tăng đột biến => RED (tích sản)
   ltMaxDebtToEquity: 2,
   ltExpensivePeRatio: 1.3, // PE > 1.3 x PE trung bình 5 năm => BLUE (cân nhắc chốt/tái cân bằng)
   takeProfitPct: 20, // không có target_price: lãi >= 20% => BLUE
@@ -98,10 +116,20 @@ function raise(acc: Acc, status: StatusColor, code: string, reason: string, acti
 
 const fmt = (n: number): string => n.toLocaleString("vi-VN", { maximumFractionDigits: 2 });
 
+/** Bối cảnh bổ sung (tính ở tầng model từ phân bổ tài sản & tin tức) — evaluatePosition vẫn là hàm thuần. */
+export interface EvalContext {
+  /** Độ lệch tỷ trọng (thực tế − mục tiêu, %) của lớp tài sản mà vị thế thuộc về (chỉ dùng cho Vàng/Trái phiếu). */
+  assetDriftPct?: number | null;
+  driftThresholdPct?: number;
+  /** Có tin xấu trọng yếu (7 ngày gần nhất) liên quan mã này. */
+  hasNegativeNews?: boolean;
+}
+
 export function evaluatePosition(
   position: Position,
   market: MarketData | null | undefined,
   fundamentals: Fundamentals | null | undefined,
+  ctx: EvalContext = {},
 ): Evaluation {
   const price = market && isNum(market.price) ? market.price : null;
   const { cost, market_value, pnl_vnd, pnl_pct } = computePnL(position.avg_price, position.qty, price);
@@ -111,71 +139,93 @@ export function evaluatePosition(
   const sl = isNum(position.stop_loss) ? position.stop_loss : null;
   const tp = isNum(position.target_price) ? position.target_price : null;
   const dist = price !== null && sl !== null && price > 0 ? round(((price - sl) / price) * 100) : null;
+  const fin = () => finalize(position, acc, { cost, market_value, pnl_vnd, pnl_pct, dist, missing });
 
   if (price === null) {
     missing.push("price");
     acc.codes.push("NO_PRICE");
     acc.reasons.push("Chưa có dữ liệu giá thị trường.");
-    return finalize(position, acc, { cost, market_value, pnl_vnd, pnl_pct, dist, missing });
+    return fin();
   }
 
-  // ---- 1) Quy tắc cắt lỗ (áp dụng mọi chiến lược/tài sản) — bất biến ----
-  if (sl !== null && price <= sl) {
-    raise(
-      acc,
-      "RED",
-      "STOP_LOSS_HIT",
-      `Giá ${fmt(price)} đã chạm/thủng mức cắt lỗ ${fmt(sl)}.`,
-      `CẮT LỖ KHẨN CẤP: bán toàn bộ ${fmt(position.qty)} ${position.ticker} theo kỷ luật stop-loss ${fmt(sl)}.`,
-    );
-  } else if (sl === null) {
-    missing.push("stop_loss");
-    if (position.asset_type === "STOCK" && pnl_pct !== null && pnl_pct <= THRESHOLDS.swingHardStopPct && position.strategy === "SWING") {
+  // ---- A) Vàng & Trái phiếu/Quỹ TP: KHÔNG áp cắt lỗ ngắn hạn. Chỉ "Nắm giữ" hoặc "Cần tái cân bằng". ----
+  if (position.asset_type !== "STOCK") {
+    const thr = ctx.driftThresholdPct ?? 5;
+    const d = ctx.assetDriftPct;
+    if (isNum(d) && Math.abs(d) > thr) {
+      raise(
+        acc,
+        "BLUE",
+        "REBALANCE",
+        `Tỷ trọng nhóm ${position.asset_type === "GOLD" ? "Vàng" : "Trái phiếu/Tiền mặt"} lệch ${d > 0 ? "+" : ""}${fmt(d)}% so với mục tiêu (ngưỡng ±${thr}%).`,
+        d > 0 ? "CẦN TÁI CÂN BẰNG: giảm bớt tỷ trọng nhóm này về mục tiêu." : "CẦN TÁI CÂN BẰNG: bổ sung tỷ trọng nhóm này về mục tiêu.",
+      );
+    } else {
+      raise(acc, "GREEN", "HOLD", "Nắm giữ: tỷ trọng trong biên cho phép, không áp cắt lỗ ngắn hạn.", "Nắm giữ theo kế hoạch phân bổ.");
+    }
+    return fin();
+  }
+
+  const isSwing = position.strategy === "SWING";
+
+  if (isSwing) {
+    // ---- B) Lướt sóng: kỷ luật cắt lỗ cứng ----
+    if (sl !== null && price <= sl) {
       raise(
         acc,
         "RED",
-        "HARD_STOP_NO_SL",
-        `Chưa đặt stop-loss và lỗ ${fmt(pnl_pct)}% (ngưỡng ${THRESHOLDS.swingHardStopPct}%).`,
-        `CẮT LỖ: lỗ vượt ${Math.abs(THRESHOLDS.swingHardStopPct)}% khi chưa có stop-loss — bán và đặt kỷ luật stop-loss cho lần sau.`,
+        "STOP_LOSS_HIT",
+        `Giá ${fmt(price)} đã chạm/thủng mức cắt lỗ ${fmt(sl)}.`,
+        `CẮT LỖ KHẨN CẤP: bán toàn bộ ${fmt(position.qty)} ${position.ticker} theo kỷ luật stop-loss ${fmt(sl)}.`,
       );
     }
-  } else if (dist !== null && dist <= THRESHOLDS.nearStopPct) {
-    raise(
-      acc,
-      "ORANGE",
-      "NEAR_STOP",
-      `Giá cách stop-loss chỉ ${fmt(dist)}%.`,
-      `Chuẩn bị sẵn lệnh bán nếu giá chạm ${fmt(sl)}; không nới stop-loss.`,
-    );
+    if (pnl_pct !== null && pnl_pct <= THRESHOLDS.swingHardStopPct) {
+      raise(
+        acc,
+        "RED",
+        "HARD_STOP_LOSS",
+        `Lỗ ${fmt(pnl_pct)}% đã vượt ngưỡng cắt lỗ cứng ${THRESHOLDS.swingHardStopPct}%.`,
+        `CẮT LỖ KHẨN CẤP: bán toàn bộ ${fmt(position.qty)} ${position.ticker} — lỗ vượt ${Math.abs(THRESHOLDS.swingHardStopPct)}%.`,
+      );
+    }
+    if (sl === null) missing.push("stop_loss");
+    else if (acc.status !== "RED" && dist !== null && dist <= THRESHOLDS.nearStopPct) {
+      raise(acc, "ORANGE", "NEAR_STOP", `Giá cách stop-loss chỉ ${fmt(dist)}%.`, `Chuẩn bị sẵn lệnh bán nếu giá chạm ${fmt(sl)}; không nới stop-loss.`);
+    }
+    evalSwing(position, market!, price, acc, missing);
+  } else {
+    // ---- C) Tích sản: KHÔNG đỏ vì giá giảm ngắn hạn; đỏ khi gãy FA hoặc gãy xu hướng dài hạn + tin xấu ----
+    if (sl !== null && price <= sl) {
+      raise(
+        acc,
+        "ORANGE",
+        "STOP_REF_HIT",
+        `Giá ${fmt(price)} chạm mức tham chiếu ${fmt(sl)} (không tự động bán với tích sản).`,
+        "Rà soát lại luận điểm & FA; chỉ thoát khi luận điểm gãy, không bán vì nhiễu giá ngắn hạn.",
+      );
+    } else if (sl === null) missing.push("stop_loss");
+    else if (dist !== null && dist <= THRESHOLDS.nearStopPct) {
+      raise(acc, "ORANGE", "NEAR_STOP", `Giá cách mức tham chiếu ${fmt(sl)} chỉ ${fmt(dist)}%.`, "Theo dõi sát tin tức & báo cáo tài chính kỳ tới.");
+    }
+    evalLongTerm(position, market!, fundamentals ?? null, price, acc, missing, ctx);
   }
 
-  // ---- 2) Quy tắc theo loại tài sản/chiến lược ----
-  if (position.asset_type === "STOCK") {
-    if (position.strategy === "SWING") evalSwing(position, market!, price, acc, missing);
-    else evalLongTerm(position, market!, fundamentals ?? null, price, acc, missing);
-  }
-
-  // ---- 3) Chốt lời (mọi loại tài sản) ----
+  // ---- D) Chốt lời (cổ phiếu) ----
   if (tp !== null && price >= tp) {
     raise(acc, "BLUE", "TARGET_HIT", `Giá ${fmt(price)} đạt mục tiêu ${fmt(tp)}.`, "Cân nhắc chốt lời một phần/toàn bộ hoặc nâng stop-loss lên vùng hòa vốn.");
   } else if (tp === null && pnl_pct !== null && pnl_pct >= THRESHOLDS.takeProfitPct) {
     raise(acc, "BLUE", "PROFIT_ZONE", `Lãi ${fmt(pnl_pct)}% (≥ ${THRESHOLDS.takeProfitPct}%) và chưa đặt giá mục tiêu.`, "Cân nhắc chốt lời một phần và đặt giá mục tiêu/trailing stop.");
   }
 
-  // ---- 4) Trạng thái xanh lá nếu không có cảnh báo và đang có lãi/ổn định ----
+  // ---- E) Xanh lá nếu không có cảnh báo ----
   if (acc.status === "GRAY") {
-    if (position.asset_type === "STOCK") {
-      const healthy =
-        position.strategy === "SWING"
-          ? isNum(market!.ma20) && price > market!.ma20 && (pnl_pct ?? 0) >= 0
-          : isNum(market!.ma200) && price > market!.ma200 && fundamentalsPass(fundamentals ?? null);
-      if (healthy) raise(acc, "GREEN", "HEALTHY", position.strategy === "SWING" ? "Giá nằm trên MA20, xu hướng ngắn hạn tốt." : "FA đạt chuẩn và giá trên MA200.", "Tiếp tục nắm giữ theo kế hoạch.");
-    } else if (pnl_pct !== null && pnl_pct >= 0) {
-      raise(acc, "GREEN", "HEALTHY", "Vị thế có lãi, chưa chạm ngưỡng cảnh báo.", "Tiếp tục nắm giữ theo kế hoạch.");
-    }
+    const healthy = isSwing
+      ? isNum(market!.ma20) && price > market!.ma20 && (pnl_pct ?? 0) >= 0
+      : isNum(market!.ma200) && price > market!.ma200 && fundamentalsPass(fundamentals ?? null);
+    if (healthy) raise(acc, "GREEN", "HEALTHY", isSwing ? "Giá nằm trên MA20, xu hướng ngắn hạn tốt." : "FA đạt chuẩn và giá trên MA200.", "Tiếp tục nắm giữ theo kế hoạch.");
   }
 
-  return finalize(position, acc, { cost, market_value, pnl_vnd, pnl_pct, dist, missing });
+  return fin();
 }
 
 function evalSwing(position: Position, m: MarketData, price: number, acc: Acc, missing: string[]): void {
@@ -203,7 +253,8 @@ function fundamentalsPass(f: Fundamentals | null): boolean {
   return true;
 }
 
-function evalLongTerm(position: Position, m: MarketData, f: Fundamentals | null, price: number, acc: Acc, missing: string[]): void {
+function evalLongTerm(position: Position, m: MarketData, f: Fundamentals | null, price: number, acc: Acc, missing: string[], ctx: EvalContext): void {
+  const breakAction = `RÀ SOÁT & GIẢM TỶ TRỌNG: luận điểm tích sản của ${position.ticker} bị phá vỡ; thực thi kế hoạch thoát theo kỷ luật.`;
   if (!f) {
     missing.push("fundamentals");
     acc.codes.push("NO_FA");
@@ -212,30 +263,36 @@ function evalLongTerm(position: Position, m: MarketData, f: Fundamentals | null,
     // Gãy FA: dòng tiền kinh doanh không đủ hỗ trợ lợi nhuận
     if (isNum(f.cfo_to_profit)) {
       if (f.cfo_to_profit < THRESHOLDS.ltMinCfoToProfit) {
-        raise(
-          acc,
-          "RED",
-          "FA_BREAK_CFO",
-          `Gãy FA: CFO/LNST = ${fmt(f.cfo_to_profit)} < ${THRESHOLDS.ltMinCfoToProfit} (chất lượng lợi nhuận kém).`,
-          `RÀ SOÁT & GIẢM TỶ TRỌNG: luận điểm tích sản của ${position.ticker} bị phá vỡ; thực thi kế hoạch thoát theo kỷ luật.`,
-        );
+        raise(acc, "RED", "FA_BREAK_CFO", `Gãy FA: CFO/LNST = ${fmt(f.cfo_to_profit)} < ${THRESHOLDS.ltMinCfoToProfit} (chất lượng lợi nhuận kém).`, breakAction);
       }
     } else missing.push("cfo_to_profit");
 
-    if (isNum(f.roe) && f.roe < THRESHOLDS.ltMinRoe) {
-      raise(acc, "ORANGE", "LOW_ROE", `ROE ${fmt(f.roe)}% < ${THRESHOLDS.ltMinRoe}%.`, "Xem lại luận điểm đầu tư dài hạn.");
-    } else if (!isNum(f.roe)) missing.push("roe");
+    if (isNum(f.roe)) {
+      if (f.roe < THRESHOLDS.ltCriticalRoe) {
+        raise(acc, "RED", "FA_BREAK_ROE", `Gãy FA: ROE chỉ ${fmt(f.roe)}% (< ${THRESHOLDS.ltCriticalRoe}%) — suy giảm mạnh.`, breakAction);
+      } else if (f.roe < THRESHOLDS.ltMinRoe) {
+        raise(acc, "ORANGE", "LOW_ROE", `ROE ${fmt(f.roe)}% < ${THRESHOLDS.ltMinRoe}%.`, "Xem lại luận điểm đầu tư dài hạn.");
+      }
+    } else missing.push("roe");
 
-    if (isNum(f.debt_to_equity) && f.debt_to_equity > THRESHOLDS.ltMaxDebtToEquity) {
-      raise(acc, "ORANGE", "HIGH_LEVERAGE", `Nợ/Vốn chủ ${fmt(f.debt_to_equity)} > ${THRESHOLDS.ltMaxDebtToEquity}.`, "Theo dõi rủi ro đòn bẩy tài chính.");
-    } else if (!isNum(f.debt_to_equity)) missing.push("debt_to_equity");
+    if (isNum(f.debt_to_equity)) {
+      if (f.debt_to_equity > THRESHOLDS.ltCriticalDebt) {
+        raise(acc, "RED", "FA_BREAK_DEBT", `Gãy FA: Nợ/Vốn chủ tăng đột biến ${fmt(f.debt_to_equity)} (> ${THRESHOLDS.ltCriticalDebt}).`, breakAction);
+      } else if (f.debt_to_equity > THRESHOLDS.ltMaxDebtToEquity) {
+        raise(acc, "ORANGE", "HIGH_LEVERAGE", `Nợ/Vốn chủ ${fmt(f.debt_to_equity)} > ${THRESHOLDS.ltMaxDebtToEquity}.`, "Theo dõi rủi ro đòn bẩy tài chính.");
+      }
+    } else missing.push("debt_to_equity");
 
     if (isNum(f.pe) && isNum(f.pe_5y_avg) && f.pe_5y_avg > 0 && f.pe > f.pe_5y_avg * THRESHOLDS.ltExpensivePeRatio) {
       raise(acc, "BLUE", "PE_EXPENSIVE", `P/E ${fmt(f.pe)} cao hơn ${Math.round((THRESHOLDS.ltExpensivePeRatio - 1) * 100)}% so với trung bình 5 năm (${fmt(f.pe_5y_avg)}).`, "Cân nhắc tái cân bằng/chốt bớt phần định giá cao.");
     }
   }
-  if (isNum(m.ma200) && price < m.ma200 && acc.status !== "RED") {
-    raise(acc, "ORANGE", "BELOW_MA200", "Giá nằm dưới MA200 (xu hướng dài hạn suy yếu).", "Xem lại luận điểm; không mua thêm cho đến khi lấy lại MA200.");
+  if (isNum(m.ma200) && price < m.ma200) {
+    if (ctx.hasNegativeNews) {
+      raise(acc, "RED", "TREND_BREAK_BAD_NEWS", "Gãy xu hướng dài hạn (giá dưới MA200) kèm tin xấu trọng yếu.", breakAction);
+    } else {
+      raise(acc, "ORANGE", "BELOW_MA200", "Giá nằm dưới MA200 (xu hướng dài hạn suy yếu) — chưa có tin xấu trọng yếu.", "Xem lại luận điểm; không mua thêm cho đến khi lấy lại MA200.");
+    }
   }
 }
 
@@ -525,4 +582,612 @@ export function taChecks(m: MarketData | null | undefined): Check[] {
     { key: "macd", label: "MACD", value: macd, rule: "> 0", pass: macd === null ? null : macd > 0 },
     { key: "vol", label: "KL / TB20", value: ratio, rule: `≥ ${THRESHOLDS.breakoutVolRatio}x = đột biến`, pass: ratio === null ? null : ratio >= THRESHOLDS.breakoutVolRatio },
   ];
+}
+
+/* ================================================================== */
+/* V2: Market Regime, Checklist, Kịch bản, Tín hiệu TA, Radar, Bản tin  */
+/* ================================================================== */
+
+export const fmtMoney = (n: number): string => {
+  const a = Math.abs(n);
+  const s = n < 0 ? "-" : "";
+  if (a >= 1e9) return `${s}${round(a / 1e9, 2).toLocaleString("vi-VN")} tỷ`;
+  if (a >= 1e6) return `${s}${round(a / 1e6, 1).toLocaleString("vi-VN")} triệu`;
+  return `${s}${Math.round(a).toLocaleString("vi-VN")} đ`;
+};
+const floorLot = (q: number): number => Math.max(0, Math.floor(q / THRESHOLDS.lotSize) * THRESHOLDS.lotSize);
+
+/** Khóa lớp tài sản dùng cho phân bổ (khớp AllocationRow.key). */
+export const assetClassKey = (p: Pick<Position, "asset_type">): AllocationRow["key"] =>
+  p.asset_type === "GOLD" ? "GOLD" : p.asset_type === "BOND" ? "BOND_CASH" : "STOCK";
+
+/* ---------------- Tin tức: sentiment ---------------- */
+
+const STRONG_NEG = ["giảm sâu", "bán tháo", "thua lỗ", "vi phạm", "xử phạt", "điều tra", "khởi tố", "bắt tạm giam", "nợ xấu", "hủy niêm yết", "chậm thanh toán", "giảm mạnh", "đình chỉ", "cảnh báo", "kiểm soát đặc biệt", "lỗ nặng", "mất vốn"];
+const WEAK_NEG = ["giảm", "áp lực", "lo ngại", "rủi ro", "khó khăn", "suy giảm", "tiêu cực", "sụt"];
+const STRONG_POS = ["kỷ lục", "trúng thầu", "vượt kế hoạch", "nâng hạng", "tăng trưởng mạnh", "ký hợp đồng", "chia cổ tức", "lãi đột biến"];
+const WEAK_POS = ["tăng", "lãi", "tích cực", "phục hồi", "mở rộng", "cải thiện", "hưởng lợi"];
+
+const countHits = (text: string, words: string[]): number => words.reduce((s, w) => s + (text.includes(w) ? 1 : 0), 0);
+
+export function classifySentiment(title: string): Sentiment {
+  const t = ` ${title.toLowerCase()} `;
+  const score = 2 * countHits(t, STRONG_POS) + countHits(t, WEAK_POS) - 2 * countHits(t, STRONG_NEG) - countHits(t, WEAK_NEG) - (t.includes(" lỗ ") ? 2 : 0);
+  return score >= 1 ? "Tích cực" : score <= -1 ? "Tiêu cực" : "Trung tính";
+}
+
+/** Tin xấu trọng yếu (từ khóa mạnh) liên quan mã trong `days` ngày gần nhất. */
+export function hasMaterialNegativeNews(news: NewsItem[], ticker: string, nowMs: number, days = 7): boolean {
+  const cutoff = nowMs - days * 86_400_000;
+  return news.some((n) => {
+    if (!n.related_tickers.includes(ticker)) return false;
+    const ts = Date.parse(n.published_at);
+    if (!Number.isFinite(ts) || ts < cutoff) return false;
+    const t = ` ${n.title.toLowerCase()} `;
+    return countHits(t, STRONG_NEG) > 0 || t.includes(" lỗ ");
+  });
+}
+
+/* ---------------- Market Regime ---------------- */
+
+export const MACRO_THRESHOLDS = { dxyHigh: 106, us10yHigh: 5.0, fxPremiumPct: 1.5, fxAbsolute: 26500 } as const;
+
+export function computeMarketRegime(input: {
+  vnindex?: MarketData | null;
+  dxy?: MarketData | null;
+  us10y?: MarketData | null;
+  usdvnd?: MarketData | null;
+}): MarketRegime {
+  const { vnindex, dxy, us10y, usdvnd } = input;
+  const reasons: string[] = [];
+
+  // Áp lực vĩ mô: >= 2/3 chỉ báo vượt ngưỡng cảnh báo
+  let hits = 0;
+  if (isNum(dxy?.price) && dxy!.price >= MACRO_THRESHOLDS.dxyHigh) {
+    hits++;
+    reasons.push(`DXY ${fmt(dxy!.price)} ≥ ${MACRO_THRESHOLDS.dxyHigh} (USD mạnh).`);
+  }
+  if (isNum(us10y?.price) && us10y!.price >= MACRO_THRESHOLDS.us10yHigh) {
+    hits++;
+    reasons.push(`US10Y ${fmt(us10y!.price)}% ≥ ${MACRO_THRESHOLDS.us10yHigh}% (lợi suất cao).`);
+  }
+  if (isNum(usdvnd?.price)) {
+    const fxHigh = isNum(usdvnd!.ma50) ? usdvnd!.price > usdvnd!.ma50 * (1 + MACRO_THRESHOLDS.fxPremiumPct / 100) : usdvnd!.price >= MACRO_THRESHOLDS.fxAbsolute;
+    if (fxHigh) {
+      hits++;
+      reasons.push(`USD/VND ${fmt(usdvnd!.price)} tăng nhanh so với nền MA50 (áp lực tỷ giá).`);
+    }
+  }
+  const macroPressure = hits >= 2;
+
+  const p = vnindex?.price;
+  const ma50 = vnindex?.ma50;
+  const ma200 = vnindex?.ma200;
+  let regime: MarketRegime["regime"] = "UNKNOWN";
+  if (isNum(p) && isNum(ma50) && isNum(ma200)) {
+    if (p < ma50 && p < ma200) {
+      regime = "DOWNTREND";
+      reasons.unshift(`VN-Index ${fmt(p)} nằm dưới cả MA50 (${fmt(ma50)}) và MA200 (${fmt(ma200)}).`);
+    } else if (p > ma50 && ma50 > ma200) {
+      regime = "UPTREND";
+      reasons.unshift(`VN-Index ${fmt(p)} > MA50 ${fmt(ma50)} > MA200 ${fmt(ma200)}.`);
+    } else {
+      regime = "SIDEWAY";
+      reasons.unshift(`VN-Index ${fmt(p)} dao động giữa MA50 (${fmt(ma50)}) và MA200 (${fmt(ma200)}).`);
+    }
+    if (macroPressure && regime !== "DOWNTREND") {
+      reasons.push("Áp lực vĩ mô tăng cao ⇒ hạ xếp hạng xuống Downtrend.");
+      regime = "DOWNTREND";
+    }
+  } else {
+    reasons.unshift("Chưa đủ dữ liệu VN-Index (giá/MA50/MA200) để xác định xu hướng.");
+  }
+
+  const playbooks: Record<MarketRegime["regime"], MarketRegime["playbook"]> = {
+    UPTREND: {
+      cash_bond_range: [10, 25],
+      swing: "Giải ngân có chọn lọc: ưu tiên mã breakout kèm volume ≥ 1,5x; trailing stop dưới MA20; không mua đuổi khi RSI ≥ 75.",
+      long_term: "Ghim hàng nắm giữ; gom thêm từng phần khi điều chỉnh về MA50 và FA vẫn đạt chuẩn.",
+      gold_bond: "Giữ ở tỷ trọng mục tiêu; không tăng thêm, tái cân bằng khi lệch > 5%.",
+    },
+    SIDEWAY: {
+      cash_bond_range: [25, 40],
+      swing: "Mua gần hỗ trợ – bán gần kháng cự với khối lượng giảm 30–50%; cắt lỗ chặt, không gồng lỗ.",
+      long_term: "Ghim hàng; gom dần từng phần (≈30%/đợt) ở vùng chiết khấu, giữ dưới trần 15%/mã.",
+      gold_bond: "Tiếp tục giữ phòng thủ; tái cân bằng nếu tỷ trọng lệch > 5% so với mục tiêu.",
+    },
+    DOWNTREND: {
+      cash_bond_range: [40, 50],
+      swing: "Dừng mở mới lướt sóng; cắt lỗ kỷ luật mã thủng stop-loss, hạ tỷ trọng cổ phiếu yếu.",
+      long_term: "Ghim hàng FA tốt, không bán vì nhiễu giá; chỉ gom thăm dò (≤ 30% khối lượng dự kiến) ở vùng chiết khấu sâu.",
+      gold_bond: "Tăng phòng thủ: giữ vàng & trái phiếu; bổ sung về tỷ trọng mục tiêu nếu đang thiếu.",
+    },
+    UNKNOWN: {
+      cash_bond_range: [30, 40],
+      swing: "Thiếu dữ liệu xu hướng: giữ kỷ luật cắt lỗ, mở mới với khối lượng nhỏ.",
+      long_term: "Giữ theo luận điểm FA; chưa gom thêm khi chưa rõ xu hướng.",
+      gold_bond: "Giữ tỷ trọng mục tiêu.",
+    },
+  };
+  const labels = { UPTREND: "Xu hướng TĂNG (Uptrend)", SIDEWAY: "Đi NGANG (Sideway)", DOWNTREND: "Xu hướng GIẢM (Downtrend)", UNKNOWN: "Chưa xác định" } as const;
+  return { regime, label: labels[regime], macro_pressure: macroPressure, reasons, playbook: playbooks[regime] };
+}
+
+/* ---------------- Kịch bản chốt lời / gom thêm ---------------- */
+
+export function computeTakeProfitScenario(
+  position: Pick<Position, "avg_price" | "qty" | "ticker">,
+  price: number | null | undefined,
+  atr: number | null | undefined,
+  fraction = 0.4,
+): TakeProfitScenario | null {
+  if (!isNum(price) || price <= 0 || position.qty <= 0 || price <= position.avg_price) return null;
+  const sellQty = Math.min(position.qty, floorLot(position.qty * fraction));
+  if (sellQty <= 0) return null;
+  const proceeds = sellQty * price;
+  const locked = (price - position.avg_price) * sellQty;
+  const remaining = position.qty - sellQty;
+  const trailing = round(Math.max(position.avg_price, isNum(atr) && atr > 0 ? price - 2 * atr : price * 0.93), 0);
+  const pct = round(fraction * 100, 0);
+  return {
+    sell_qty: sellQty, sell_fraction_pct: pct, price, proceeds, locked_profit: locked, remaining_qty: remaining, trailing_stop: trailing,
+    text: `Nếu chốt ${pct}% (${sellQty.toLocaleString("vi-VN")} cp) tại ${fmt(price)} → thu về ${fmtMoney(proceeds)}, khóa lãi ${fmtMoney(locked)}, giữ ${remaining.toLocaleString("vi-VN")} cp theo Trailing Stop ${fmt(trailing)}.`,
+  };
+}
+
+export function computeAveragingScenario(input: {
+  position: Pick<Position, "avg_price" | "qty">;
+  price: number | null | undefined;
+  nav: number;
+  maxPositionPct: number;
+  /** Tỷ lệ giá trị vị thế hiện tại dùng để gom thêm (mặc định 30%). */
+  addFraction?: number;
+}): AveragingScenario | null {
+  const { position, price, nav, maxPositionPct } = input;
+  if (!isNum(price) || price <= 0 || nav <= 0 || price >= position.avg_price) return null;
+  const mv = price * position.qty;
+  const room = nav * (maxPositionPct / 100) - mv;
+  const wish = mv * (input.addFraction ?? 0.3);
+  const addQty = floorLot(Math.min(room, wish) / price);
+  if (addQty <= 0) {
+    return {
+      add_qty: 0, add_amount: 0, price, new_avg_price: position.avg_price, new_qty: position.qty,
+      new_weight_pct: round((mv / nav) * 100), within_cap: false,
+      text: `Không nên gom thêm: tỷ trọng mã đã ${round((mv / nav) * 100)}% NAV, sát/vượt trần ${maxPositionPct}%/mã.`,
+    };
+  }
+  const addAmount = addQty * price;
+  const newQty = position.qty + addQty;
+  const newAvg = round((position.avg_price * position.qty + addAmount) / newQty, 0);
+  const weight = round(((newQty * price) / nav) * 100);
+  return {
+    add_qty: addQty, add_amount: addAmount, price, new_avg_price: newAvg, new_qty: newQty, new_weight_pct: weight, within_cap: weight <= maxPositionPct,
+    text: `Nếu mua thêm ${fmtMoney(addAmount)} (${addQty.toLocaleString("vi-VN")} cp) tại ${fmt(price)} → giá vốn mới hạ xuống ${fmt(newAvg)}, tỷ trọng mã lên ${weight}% NAV (trần ${maxPositionPct}%/mã).`,
+  };
+}
+
+/* ---------------- Điều chỉnh giá vốn: chia cổ tức / tách cổ phiếu ---------------- */
+
+export function computePositionAdjustment(
+  p: Pick<Position, "avg_price" | "qty">,
+  kind: AdjustmentKind,
+  value: number,
+): { avg_price: number; qty: number; note: string } | null {
+  if (!isNum(value) || value <= 0 || !isNum(p.avg_price) || p.avg_price <= 0 || !isNum(p.qty) || p.qty <= 0) return null;
+  const cost = p.avg_price * p.qty;
+  if (kind === "SPLIT" || kind === "STOCK_DIVIDEND") {
+    const ratio = kind === "SPLIT" ? value : 1 + value / 100;
+    if (ratio <= 0) return null;
+    const newQty = Math.floor(p.qty * ratio);
+    if (newQty <= 0) return null;
+    return {
+      qty: newQty,
+      avg_price: round(cost / newQty, 2),
+      note: kind === "SPLIT" ? `Tách cổ phiếu ${value}:1` : `Cổ phiếu thưởng ${value}%`,
+    };
+  }
+  const newAvg = p.avg_price - value;
+  if (newAvg <= 0) return null;
+  return { qty: p.qty, avg_price: round(newAvg, 2), note: `Cổ tức tiền mặt ${fmt(value)} đ/cp (hạ giá vốn)` };
+}
+
+/* ---------------- Hỗ trợ & tín hiệu TA trên nến ---------------- */
+
+export function computeSupport(candles: Candle[], lookback = 30): number | null {
+  if (candles.length < 5) return null;
+  const lows = candles.slice(-lookback).map((c) => c.low);
+  return Math.min(...lows);
+}
+
+const meanVol = (c: Candle[], from: number, to: number): number => {
+  let s = 0;
+  let n = 0;
+  for (let i = Math.max(0, from); i < to; i++) {
+    s += c[i]!.volume ?? 0;
+    n++;
+  }
+  return n ? s / n : 0;
+};
+
+/** Tối đa 4 tín hiệu độ tin cậy cao (mỗi loại tối đa 1, lấy tín hiệu gần nhất trong 15 phiên). */
+export function detectTaSignals(candles: Candle[], opts: { stopLoss?: number | null; recent?: number } = {}): TaSignal[] {
+  const n = candles.length;
+  if (n < 30) return [];
+  const recent = opts.recent ?? 15;
+  const closes = candles.map((c) => c.close);
+  const ma20 = smaSeries(closes, 20);
+  const ma50 = smaSeries(closes, 50);
+  const rsi = rsiSeries(closes, 14);
+  const found: Partial<Record<TaSignalType, TaSignal>> = {};
+
+  for (let i = n - 1; i >= Math.max(21, n - recent); i--) {
+    const c = candles[i]!;
+    const prevHigh = Math.max(...candles.slice(i - 20, i).map((x) => x.high));
+    const prevLow = Math.min(...candles.slice(i - 20, i).map((x) => x.low));
+    const avgVol = meanVol(candles, i - 20, i);
+    const vol = c.volume ?? 0;
+    const ratio = avgVol > 0 ? vol / avgVol : 0;
+    const heavy = ratio >= THRESHOLDS.breakoutVolRatio;
+
+    if (!found.BREAKOUT && c.close > prevHigh && heavy) {
+      found.BREAKOUT = { type: "BREAKOUT", time: c.time, side: "BUY", title: "Breakout kèm khối lượng", reason: `Giá đóng cửa ${fmt(c.close)} vượt đỉnh 20 phiên (${fmt(prevHigh)}) với khối lượng ${round(ratio)} lần TB20 → dòng tiền xác nhận, xác suất duy trì đà tăng cao. Mua thăm dò, stop-loss dưới đỉnh cũ.` };
+    }
+    if (!found.BREAKDOWN) {
+      const brokeSupport = c.close < prevLow && heavy;
+      const brokeStop = isNum(opts.stopLoss) && c.close < opts.stopLoss && i > 0 && candles[i - 1]!.close >= opts.stopLoss && heavy;
+      if (brokeSupport || brokeStop) {
+        found.BREAKDOWN = { type: "BREAKDOWN", time: c.time, side: "SELL", title: "Thủng hỗ trợ/Stop-loss kèm volume lớn", reason: brokeStop ? `Giá ${fmt(c.close)} thủng stop-loss ${fmt(opts.stopLoss as number)} kèm khối lượng ${round(ratio)} lần TB20 → tín hiệu phân phối, thực thi cắt lỗ theo kỷ luật.` : `Giá ${fmt(c.close)} thủng đáy 20 phiên (${fmt(prevLow)}) kèm khối lượng ${round(ratio)} lần TB20 → hỗ trợ gãy, không bắt đáy, ưu tiên hạ tỷ trọng.` };
+      }
+    }
+    if (!found.PULLBACK) {
+      const range = c.high - c.low;
+      if (range > 0) {
+        const lowerWick = (Math.min(c.open, c.close) - c.low) / range;
+        for (const [ma, name, series] of [[ma20[i], "MA20", ma20], [ma50[i], "MA50", ma50]] as const) {
+          const prevMa = series[i - 5];
+          if (isNum(ma) && isNum(prevMa) && ma > prevMa && c.low <= ma * 1.005 && c.close > ma && lowerWick >= 0.5) {
+            found.PULLBACK = { type: "PULLBACK", time: c.time, side: "BUY", title: `Pullback chạm ${name} rút chân`, reason: `Giá chạm ${name} (${fmt(ma)}) rồi rút chân (bóng dưới ≥ 50% thân nến) và đóng cửa trên ${name} khi ${name} đang dốc lên → lực cầu bảo vệ xu hướng, điểm mua rủi ro thấp với stop-loss dưới ${fmt(c.low)}.` };
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Phân kỳ RSI bằng các đỉnh/đáy xoay (pivot 2 nến mỗi bên) trong 40 phiên gần nhất.
+  const start = Math.max(16, n - 40);
+  const pivLows: number[] = [];
+  const pivHighs: number[] = [];
+  for (let j = start; j <= n - 3; j++) {
+    const lo = candles[j]!.low;
+    const hi = candles[j]!.high;
+    const around = [j - 2, j - 1, j + 1, j + 2].map((k) => candles[k]!);
+    if (around.every((x) => x.low > lo)) pivLows.push(j);
+    if (around.every((x) => x.high < hi)) pivHighs.push(j);
+  }
+  const div: TaSignal[] = [];
+  if (pivLows.length >= 2) {
+    const [a, b] = pivLows.slice(-2) as [number, number];
+    const ra = rsi[a];
+    const rb = rsi[b];
+    if (isNum(ra) && isNum(rb) && candles[b]!.low < candles[a]!.low && rb > ra + 2 && ra < 45 && b >= n - recent - 2) {
+      div.push({ type: "RSI_DIVERGENCE", time: candles[b]!.time, side: "BUY", title: "Phân kỳ dương RSI", reason: `Giá tạo đáy thấp hơn (${fmt(candles[b]!.low)} < ${fmt(candles[a]!.low)}) nhưng RSI tạo đáy cao hơn (${fmt(rb)} > ${fmt(ra)}) → đà giảm suy yếu, khả năng hồi phục; chỉ mua khi có nến xác nhận.` });
+    }
+  }
+  if (pivHighs.length >= 2) {
+    const [a, b] = pivHighs.slice(-2) as [number, number];
+    const ra = rsi[a];
+    const rb = rsi[b];
+    if (isNum(ra) && isNum(rb) && candles[b]!.high > candles[a]!.high && rb < ra - 2 && ra > 55 && b >= n - recent - 2) {
+      div.push({ type: "RSI_DIVERGENCE", time: candles[b]!.time, side: "SELL", title: "Phân kỳ âm RSI", reason: `Giá tạo đỉnh cao hơn (${fmt(candles[b]!.high)} > ${fmt(candles[a]!.high)}) nhưng RSI tạo đỉnh thấp hơn (${fmt(rb)} < ${fmt(ra)}) → động lượng tăng suy yếu, cân nhắc chốt bớt/siết stop-loss.` });
+    }
+  }
+  if (div.length > 0) found.RSI_DIVERGENCE = div.sort((x, y) => y.time.localeCompare(x.time))[0];
+
+  return (Object.values(found) as TaSignal[]).sort((x, y) => y.time.localeCompare(x.time)).slice(0, 4);
+}
+
+/* ---------------- Trade Plan & Radar ---------------- */
+
+export function buildTradePlan(a: {
+  market: MarketData;
+  zone: { low: number; high: number };
+  strategy: Strategy;
+  nav: number;
+  riskPct: number;
+  maxPositionPct: number;
+  maxSectorPct: number;
+  existingTickerValue?: number;
+  existingSectorValue?: number;
+}): TradePlan | null {
+  const price = a.market.price;
+  if (!isNum(price) || price <= 0 || a.zone.low <= 0 || a.zone.high < a.zone.low) return null;
+  if (price < a.zone.low) return null; // đã thủng vùng mua: chờ cấu trúc mới
+  const atr = isNum(a.market.atr14) && a.market.atr14 > 0 ? a.market.atr14 : price * 0.02;
+  const inZone = price <= a.zone.high * 1.01;
+  const entry = inZone ? price : a.zone.high;
+  const stop = round(a.zone.low - 0.75 * atr, 0);
+  if (stop <= 0 || stop >= entry) return null;
+  const risk = entry - stop;
+  const target = round(entry + 2.5 * risk, 0);
+  const size = computePositionSize({
+    nav: a.nav, entry, stop, riskPct: a.riskPct, maxPositionPct: a.maxPositionPct, maxSectorPct: a.maxSectorPct,
+    existingTickerValue: a.existingTickerValue, existingSectorValue: a.existingSectorValue,
+  });
+  const maxQty = size.valid ? size.capped_qty : 0;
+  const warnings = [...size.warnings, ...(size.valid ? [] : size.error ? [size.error] : [])];
+  if (risk / entry > 0.12) warnings.push("Khoảng cách cắt lỗ > 12% giá vào: rủi ro/lệnh lớn, cân nhắc giảm khối lượng.");
+  return {
+    action: inZone ? "MUA THĂM DÒ" : "CHỜ MUA",
+    strategy: a.strategy,
+    zone_low: a.zone.low,
+    zone_high: a.zone.high,
+    entry: round(entry, 0),
+    stop_loss: stop,
+    target,
+    rr: round((target - entry) / risk),
+    max_qty: maxQty,
+    first_tranche_qty: floorLot(maxQty * 0.3),
+    position_value: maxQty * entry,
+    warnings,
+  };
+}
+
+/** Vùng mua theo hỗ trợ MA gần nhất dưới giá (MA20/MA50/MA200) ± 0,5 ATR. */
+export function radarZone(m: MarketData): { low: number; high: number } | null {
+  const price = m.price;
+  if (!isNum(price)) return null;
+  const atr = isNum(m.atr14) && m.atr14 > 0 ? m.atr14 : price * 0.02;
+  const supports = [m.ma20, m.ma50, m.ma200].filter(isNum).filter((v) => v <= price * 1.02).sort((a, b) => b - a);
+  const s = supports[0];
+  if (s === undefined) return null;
+  return { low: round(s - 0.5 * atr, 0), high: round(s + 0.5 * atr, 0) };
+}
+
+export function faChecksForScreener(r: ScreenerRow): { label: string; value: number | null; rule: string; pass: boolean | null }[] {
+  const v = (x: number | null | undefined) => (isNum(x) ? x : null);
+  const cmp = (val: number | null, ok: (x: number) => boolean) => (val === null ? null : ok(val));
+  if (r.sector_type === "BANK") {
+    const pbRef = v(r.pb_5y_avg);
+    return [
+      { label: "ROE (%)", value: v(r.roe), rule: "≥ 15", pass: cmp(v(r.roe), (x) => x >= 15) },
+      { label: "P/B", value: v(r.pb), rule: pbRef !== null ? `≤ 1,1x TB5N (${round(pbRef * 1.1)})` : "≤ 1,1x TB 5 năm", pass: v(r.pb) === null || pbRef === null ? null : r.pb! <= pbRef * 1.1 },
+      { label: "Nợ xấu NPL (%)", value: v(r.npl), rule: "< 2", pass: cmp(v(r.npl), (x) => x < 2) },
+      { label: "Tăng trưởng LNST (%)", value: v(r.profit_growth), rule: "> 0", pass: cmp(v(r.profit_growth), (x) => x > 0) },
+    ];
+  }
+  const peRef = v(r.pe_5y_avg);
+  return [
+    { label: "ROE (%)", value: v(r.roe), rule: "≥ 15", pass: cmp(v(r.roe), (x) => x >= 15) },
+    { label: "CFO/LNST", value: v(r.cfo_to_profit), rule: "≥ 0,8", pass: cmp(v(r.cfo_to_profit), (x) => x >= 0.8) },
+    { label: "Nợ vay/VCSH", value: v(r.debt_to_equity), rule: "< 0,8", pass: cmp(v(r.debt_to_equity), (x) => x < 0.8) },
+    { label: "P/E", value: v(r.pe), rule: peRef !== null ? `≤ 1,1x TB5N (${round(peRef * 1.1)})` : "≤ 1,1x TB 5 năm", pass: v(r.pe) === null || peRef === null ? null : r.pe! <= peRef * 1.1 },
+  ];
+}
+
+export function scoreRadarCandidate(
+  row: ScreenerRow,
+  market: MarketData | null | undefined,
+  ctx: { nav: number; riskPct: number; maxPositionPct: number; maxSectorPct: number },
+): RadarPick | null {
+  if (!market || !isNum(market.price)) return null;
+  const zone = radarZone(market);
+  if (!zone) return null;
+  const checks = faChecksForScreener(row);
+  const faPass = checks.filter((c) => c.pass === true).length;
+  const strategy: Strategy = faPass === checks.length ? "LONG_TERM" : "SWING";
+  const plan = buildTradePlan({ market, zone, strategy, nav: ctx.nav, riskPct: ctx.riskPct, maxPositionPct: ctx.maxPositionPct, maxSectorPct: ctx.maxSectorPct });
+  if (!plan || plan.rr < 2) return null;
+  const price = market.price;
+
+  let ta = 0;
+  const reasons: string[] = [];
+  const longTrendOk = !isNum(market.ma200) || price >= market.ma200;
+  if (longTrendOk) {
+    ta += 12;
+    reasons.push(isNum(market.ma200) ? `Giá trên MA200 (${fmt(market.ma200)}): xu hướng dài hạn còn nguyên.` : "Chưa có MA200.");
+  }
+  const distToZone = price <= plan.zone_high ? 0 : ((price - plan.zone_high) / plan.zone_high) * 100;
+  if (distToZone === 0) {
+    ta += 16;
+    reasons.push(`Giá đang trong vùng hỗ trợ ${fmt(plan.zone_low)}–${fmt(plan.zone_high)}.`);
+  } else if (distToZone <= 6) {
+    ta += Math.round(8 * (1 - distToZone / 6));
+    reasons.push(`Giá cách vùng mua ${round(distToZone)}% — chờ nhịp hồi về hỗ trợ.`);
+  }
+  if (isNum(market.rsi14) && market.rsi14 >= 30 && market.rsi14 <= 60) {
+    ta += 8;
+    reasons.push(`RSI14 ${fmt(market.rsi14)}: chưa quá mua.`);
+  }
+  ta += 4; // R:R >= 2 đã được bảo đảm bởi plan
+  const fa = faPass * 15;
+  reasons.unshift(`FA đạt ${faPass}/${checks.length} tiêu chí (${row.sector_type === "BANK" ? "nhóm Ngân hàng" : "nhóm phi tài chính"}).`);
+
+  return {
+    ticker: row.ticker, name: row.name, sector_type: row.sector_type, score: Math.min(100, fa + ta),
+    fa_checks: checks, fa_pass: faPass, fa_total: checks.length, reasons, plan, price,
+  };
+}
+
+/** Lọc & xếp hạng Top mã Radar (FA đạt tối thiểu n-1 tiêu chí, giá không gãy MA200, gần vùng mua). */
+export function pickRadar(
+  rows: ScreenerRow[],
+  marketBy: Record<string, MarketData | undefined>,
+  ctx: { nav: number; riskPct: number; maxPositionPct: number; maxSectorPct: number },
+  limit = 10,
+): RadarPick[] {
+  const picks: RadarPick[] = [];
+  for (const r of rows) {
+    const p = scoreRadarCandidate(r, marketBy[r.ticker], ctx);
+    if (!p) continue;
+    const m = marketBy[r.ticker]!;
+    if (p.fa_pass < p.fa_total - 1) continue;
+    if (isNum(m.ma200) && m.price! < m.ma200 * 0.97) continue;
+    if (m.price! > p.plan.zone_high * 1.06) continue;
+    picks.push(p);
+  }
+  return picks.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/* ---------------- Việc cần làm hôm nay ---------------- */
+
+export function buildActionChecklist(input: {
+  rows: { position: Position; ev: Evaluation; market?: MarketData; fa?: Fundamentals }[];
+  watch: { item: WatchItem; ev: WatchEvaluation; market?: MarketData }[];
+  radar?: RadarPick[];
+  allocation: AllocationRow[];
+  nav: NavSummary;
+  config: Pick<AppConfig, "risk_per_trade_pct" | "max_position_pct" | "max_sector_pct">;
+  regime: MarketRegime;
+}): ActionItem[] {
+  const { rows, watch, radar = [], allocation, nav, config, regime } = input;
+  const out: ActionItem[] = [];
+
+  // Ưu tiên 1 — xử lý rủi ro (Đỏ)
+  for (const r of rows) {
+    if (r.ev.status !== "RED" || r.position.asset_type !== "STOCK") continue;
+    const price = r.market?.price ?? null;
+    const proceeds = price !== null ? price * r.position.qty : null;
+    const isSwing = r.position.strategy === "SWING";
+    out.push({
+      priority: 1,
+      label: "BÁN CẮT LỖ",
+      ticker: r.position.ticker,
+      title: isSwing ? `Cắt lỗ ${r.position.ticker} theo kỷ luật` : `Thoát ${r.position.ticker} — gãy luận điểm tích sản`,
+      detail: `${r.ev.reasons[0] ?? r.ev.action} Bán ${r.position.qty.toLocaleString("vi-VN")} cp${price !== null ? ` tại ~${fmt(price)}` : ""}${proceeds !== null ? ` → thu về ${fmtMoney(proceeds)} tiền mặt` : ""}${r.ev.pnl_vnd !== null ? `, ${r.ev.pnl_vnd < 0 ? "lỗ" : "lãi"} ${fmtMoney(Math.abs(r.ev.pnl_vnd))}` : ""}.`,
+      price,
+      qty: r.position.qty,
+      amount: proceeds,
+    });
+  }
+
+  // Ưu tiên 2 — chốt lời / tái cân bằng
+  for (const r of rows) {
+    if (r.position.asset_type !== "STOCK" || r.ev.status !== "BLUE") continue;
+    const sc = computeTakeProfitScenario(r.position, r.market?.price, r.market?.atr14);
+    if (!sc) continue;
+    out.push({
+      priority: 2, label: "CHỐT LỜI 1 PHẦN", ticker: r.position.ticker, title: `Chốt lời một phần ${r.position.ticker}`,
+      detail: `${r.ev.reasons[0] ?? ""} ${sc.text}`.trim(), price: sc.price, qty: sc.sell_qty, amount: sc.proceeds,
+    });
+  }
+  const worst = [...allocation].filter((a) => a.alert).sort((a, b) => Math.abs(b.drift_pct) - Math.abs(a.drift_pct))[0];
+  if (worst && nav.nav > 0) {
+    const amount = (Math.abs(worst.drift_pct) / 100) * nav.nav;
+    const over = worst.drift_pct > 0;
+    const addsRisk = !over && worst.key === "STOCK";
+    const wait = addsRisk && regime.regime === "DOWNTREND";
+    out.push({
+      priority: 2, label: "TÁI CÂN BẰNG", ticker: null,
+      title: `${worst.label}: ${over ? "vượt" : "thiếu"} ${round(Math.abs(worst.drift_pct))}% so với mục tiêu`,
+      detail: wait
+        ? `Cần bổ sung khoảng ${fmtMoney(amount)} vào ${worst.label} nhưng thị trường đang Downtrend → chờ thị trường ổn định rồi mới giải ngân.`
+        : `${over ? "Giảm" : "Bổ sung"} khoảng ${fmtMoney(amount)} ở nhóm ${worst.label} (từ ${worst.actual_pct}% về mục tiêu ${worst.target_pct}%).`,
+      price: null, qty: null, amount,
+    });
+  }
+
+  // Ưu tiên 3 — cơ hội & ghim hàng
+  for (const w of watch) {
+    if (w.ev.signal !== "BUY_ZONE" || !w.market) continue;
+    const plan = buildTradePlan({
+      market: w.market, zone: { low: w.item.buy_zone_low, high: w.item.buy_zone_high }, strategy: w.item.strategy,
+      nav: nav.nav, riskPct: config.risk_per_trade_pct, maxPositionPct: config.max_position_pct, maxSectorPct: config.max_sector_pct,
+    });
+    if (!plan) continue;
+    const blocked = regime.regime === "DOWNTREND" && w.item.strategy === "SWING";
+    out.push({
+      priority: 3, label: blocked ? "CHỜ" : "MUA THĂM DÒ", ticker: w.item.ticker,
+      title: blocked ? `${w.item.ticker} chạm vùng mua nhưng Downtrend` : `${w.item.ticker} về vùng mua đẹp`,
+      detail: blocked
+        ? `Thị trường Downtrend: dừng mở mới lướt sóng. Kế hoạch tham khảo: vùng ${fmt(plan.zone_low)}–${fmt(plan.zone_high)}, stop-loss ${fmt(plan.stop_loss)}, target ${fmt(plan.target)}.`
+        : `Vùng mua ${fmt(plan.zone_low)}–${fmt(plan.zone_high)} · Stop-loss ${fmt(plan.stop_loss)} · Target ${fmt(plan.target)} (R:R ${plan.rr}:1). Đợt 1 (30%): ${plan.first_tranche_qty.toLocaleString("vi-VN")} cp ≈ ${fmtMoney(plan.first_tranche_qty * plan.entry)}.`,
+      price: plan.entry, qty: blocked ? null : plan.first_tranche_qty, amount: blocked ? null : plan.first_tranche_qty * plan.entry,
+    });
+  }
+  const seenTickers = new Set([
+    ...rows.map((r) => r.position.ticker),
+    ...watch.map((w) => w.item.ticker),
+  ]);
+  for (const rp of radar) {
+    if (rp.plan.action !== "MUA THĂM DÒ" || seenTickers.has(rp.ticker)) continue;
+    const blocked = regime.regime === "DOWNTREND" && rp.plan.strategy === "SWING";
+    out.push({
+      priority: 3,
+      label: blocked ? "CHỜ" : "MUA THĂM DÒ",
+      ticker: rp.ticker,
+      title: blocked ? `Radar ${rp.ticker} về vùng mua nhưng Downtrend` : `Radar: ${rp.ticker} (${rp.score}đ) về vùng mua đẹp`,
+      detail: blocked
+        ? `Thị trường Downtrend: dừng mở mới lướt sóng. Vùng mua ${fmt(rp.plan.zone_low)}–${fmt(rp.plan.zone_high)}, SL ${fmt(rp.plan.stop_loss)}, Target ${fmt(rp.plan.target)}.`
+        : `Vùng mua ${fmt(rp.plan.zone_low)}–${fmt(rp.plan.zone_high)} · Stop-loss ${fmt(rp.plan.stop_loss)} · Target ${fmt(rp.plan.target)} (R:R ${rp.plan.rr}:1). Đợt 1 (30%): ${rp.plan.first_tranche_qty.toLocaleString("vi-VN")} cp ≈ ${fmtMoney(rp.plan.first_tranche_qty * rp.plan.entry)}.`,
+      price: rp.plan.entry,
+      qty: blocked ? null : rp.plan.first_tranche_qty,
+      amount: blocked ? null : rp.plan.first_tranche_qty * rp.plan.entry,
+    });
+    seenTickers.add(rp.ticker);
+  }
+  if (regime.regime === "DOWNTREND") {
+    const hold = rows.find((r) => r.position.asset_type === "STOCK" && r.position.strategy === "LONG_TERM" && r.ev.status === "GREEN");
+    if (hold) {
+      out.push({
+        priority: 3, label: "GHIM HÀNG", ticker: hold.position.ticker, title: `Ghim hàng ${hold.position.ticker}`,
+        detail: "Thị trường Downtrend nhưng FA vẫn đạt chuẩn và giá trên MA200 — không bán theo nhiễu giá ngắn hạn.", price: null, qty: null, amount: null,
+      });
+    }
+  }
+  return out.sort((a, b) => a.priority - b.priority).slice(0, 5);
+}
+
+/* ---------------- Bản tin 30 giây ---------------- */
+
+export function buildMorningBrief(input: {
+  regime: MarketRegime;
+  vnindex?: MarketData | null;
+  dxy?: MarketData | null;
+  us10y?: MarketData | null;
+  usdvnd?: MarketData | null;
+  xau?: MarketData | null;
+  news: NewsItem[];
+  holdings: string[];
+}): MorningBrief {
+  const { regime, vnindex, dxy, us10y, usdvnd, xau } = input;
+  const ch = (m?: MarketData | null) => (m && isNum(m.change_pct) ? m.change_pct : 0);
+
+  const stockTone: Sentiment = regime.regime === "UPTREND" ? "Tích cực" : regime.regime === "DOWNTREND" ? "Tiêu cực" : "Trung tính";
+  const stockText = `${regime.label}${isNum(vnindex?.price) ? `, VN-Index ${fmt(vnindex!.price)} (${ch(vnindex) >= 0 ? "+" : ""}${fmt(ch(vnindex))}%)` : ""}${regime.macro_pressure ? "; áp lực vĩ mô cao" : ""}.`;
+
+  let g = 0;
+  if (ch(xau) > 0.2) g++;
+  if (ch(xau) < -0.2) g--;
+  if (ch(dxy) > 0.2) g--;
+  if (ch(dxy) < -0.2) g++;
+  if (ch(us10y) > 1) g--;
+  if (ch(us10y) < -1) g++;
+  const goldTone: Sentiment = g > 0 ? "Tích cực" : g < 0 ? "Tiêu cực" : "Trung tính";
+  const goldText = `XAU/USD ${isNum(xau?.price) ? fmt(xau!.price) : "Chưa có dữ liệu"} (${ch(xau) >= 0 ? "+" : ""}${fmt(ch(xau))}%), DXY ${isNum(dxy?.price) ? fmt(dxy!.price) : "Chưa có dữ liệu"} (${ch(dxy) >= 0 ? "+" : ""}${fmt(ch(dxy))}%).`;
+
+  let b = 0;
+  if (ch(us10y) > 0.5) b--;
+  if (ch(us10y) < -0.5) b++;
+  if (ch(usdvnd) > 0.3) b--;
+  const bondTone: Sentiment = b > 0 ? "Tích cực" : b < 0 ? "Tiêu cực" : "Trung tính";
+  const bondText = `US10Y ${isNum(us10y?.price) ? fmt(us10y!.price) + "%" : "Chưa có dữ liệu"} (${ch(us10y) >= 0 ? "+" : ""}${fmt(ch(us10y))}%), USD/VND ${isNum(usdvnd?.price) ? fmt(usdvnd!.price) : "Chưa có dữ liệu"} (${ch(usdvnd) >= 0 ? "+" : ""}${fmt(ch(usdvnd))}%).`;
+
+  const set = new Set(input.holdings);
+  const holding_news = input.news
+    .filter((n) => n.related_tickers.some((t) => set.has(t)))
+    .slice(0, 6)
+    .map((n) => ({
+      ticker: n.related_tickers.find((t) => set.has(t))!, title: n.title, url: n.url, source: n.source,
+      sentiment: classifySentiment(n.title), published_at: n.published_at,
+    }));
+
+  return {
+    impacts: [
+      { asset: "Cổ phiếu", tone: stockTone, text: stockText },
+      { asset: "Vàng", tone: goldTone, text: goldText },
+      { asset: "Trái phiếu", tone: bondTone, text: bondText },
+    ],
+    holding_news,
+  };
 }

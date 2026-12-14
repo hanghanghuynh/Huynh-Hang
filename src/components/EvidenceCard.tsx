@@ -73,7 +73,15 @@ export default function EvidenceCard({ model, ticker, autoAi }: { model: Model; 
         <section><CheckList title="① Chỉ số cơ bản (FA)" checks={faChecks(fa)} />{!fa && <p className="mt-1 text-xs text-slate-500">Chưa có dữ liệu FA cho mã này.</p>}</section>
         <section className="space-y-2">
           <CheckList title="② Tín hiệu kỹ thuật (TA)" checks={taChecks(market)} />
-          <CandleChart ticker={ticker} stopLoss={pr?.position.stop_loss ?? null} target={pr?.position.target_price ?? null} avg={pr?.position.avg_price ?? null} price={market?.price ?? null} />
+          <CandleChart
+            ticker={ticker}
+            stopLoss={pr?.position.stop_loss ?? null}
+            target={pr?.position.target_price ?? null}
+            avg={pr?.position.avg_price ?? null}
+            price={market?.price ?? null}
+            buyZoneLow={wr?.item.buy_zone_low ?? null}
+            buyZoneHigh={wr?.item.buy_zone_high ?? null}
+          />
         </section>
         <section>
           <h4 className="mb-1 text-xs font-bold uppercase tracking-wide text-slate-400">③ Tin tức liên quan</h4>

@@ -20,6 +20,16 @@ const LOCK_MS = 15 * 60 * 1000;
 
 const body = z.object({ pin: z.string().min(1).max(64) });
 
+/** APP_PIN_HASH (SHA-256) ưu tiên; hoặc APP_PIN (văn bản thường). Mock không có PIN => 1234. null = chưa cấu hình. */
+function checkPin(pin: string): boolean | null {
+  const hash = process.env.APP_PIN_HASH;
+  const plain = process.env.APP_PIN;
+  if (hash) return safeEqualHex(sha256Hex(pin), hash.toLowerCase());
+  if (plain) return safeEqualHex(sha256Hex(pin), sha256Hex(plain));
+  if (isMock()) return safeEqualHex(sha256Hex(pin), sha256Hex("1234"));
+  return null;
+}
+
 export default async (req: Request): Promise<Response> => {
   try {
     if (req.method === "GET") {
@@ -37,10 +47,10 @@ export default async (req: Request): Promise<Response> => {
     const parsed = body.safeParse(await req.json().catch(() => null));
     if (!parsed.success) return errorResponse(400, "Dữ liệu không hợp lệ.");
 
-    const expected = process.env.APP_PIN_HASH || (isMock() ? sha256Hex("1234") : "");
-    if (!expected) return errorResponse(500, "APP_PIN_HASH chưa được cấu hình trên server.");
+    const ok = checkPin(parsed.data.pin);
+    if (ok === null) return errorResponse(500, "Chưa cấu hình mã PIN trên server (đặt APP_PIN hoặc APP_PIN_HASH).");
 
-    if (!safeEqualHex(sha256Hex(parsed.data.pin), expected.toLowerCase())) {
+    if (!ok) {
       const n = (rec?.n ?? 0) + 1;
       attempts.set(ip, { n, until: n >= MAX_FAILS ? Date.now() + LOCK_MS : 0 });
       await new Promise((r) => setTimeout(r, 400));

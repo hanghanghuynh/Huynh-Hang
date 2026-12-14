@@ -3,7 +3,7 @@ import { GoogleGenerativeAI, SchemaType } from "@google/generative-ai";
 import { z } from "zod";
 import { isMaterialSignal } from "../../src/core/ruleEngine";
 import { AI_DISCLAIMER, type AIAnalysisResponse, type AIAnalysisResult, type AIAnalysisRequestPayload } from "../../src/types/investment";
-import { errorResponse, isMock, json, requireAuth, requireJson, sha256Hex } from "./_lib/common";
+import { errorResponse, isMockAi, json, requireAuth, requireJson, sha256Hex } from "./_lib/common";
 import { aiRequestSchema } from "./_lib/schemas";
 import { getStore, HttpError } from "./_lib/store";
 
@@ -146,7 +146,7 @@ export default async (req: Request): Promise<Response> => {
     const hit = await store.getCache(payload.ticker, hash, CACHE_TTL_MS);
     if (hit) {
       try {
-        const body: AIAnalysisResponse = { result: JSON.parse(hit.ai_response_json) as AIAnalysisResult, cached: true, created_at: hit.created_at, mock: isMock() };
+        const body: AIAnalysisResponse = { result: JSON.parse(hit.ai_response_json) as AIAnalysisResult, cached: true, created_at: hit.created_at, mock: isMockAi() };
         return json(body);
       } catch {
         /* cache hỏng => tiếp tục gọi mới */
@@ -158,11 +158,11 @@ export default async (req: Request): Promise<Response> => {
       if (process.env.AI_AUTO_ENABLED !== "true") return json({ skipped: true, reason: "Gọi tự động đang tắt (AI_AUTO_ENABLED)." });
       if (!isMaterialSignal(payload.rule_status)) return json({ skipped: true, reason: "Tín hiệu không trọng yếu." });
     }
-    if (!isMock() && overBudget()) return errorResponse(429, "Đã đạt giới hạn số lần gọi AI mỗi giờ.");
+    if (!isMockAi() && overBudget()) return errorResponse(429, "Đã đạt giới hạn số lần gọi AI mỗi giờ.");
 
     // 3) Gọi AI (hoặc mock)
     let raw: z.infer<typeof resultSchema>;
-    if (isMock()) raw = mockResult(payload);
+    if (isMockAi()) raw = mockResult(payload);
     else {
       callLog.push(Date.now());
       raw = await callGemini(payload);
@@ -170,7 +170,7 @@ export default async (req: Request): Promise<Response> => {
     const result = enforceGuardrails(raw, payload);
     const created_at = new Date().toISOString();
     await store.putCache({ ticker: payload.ticker, signal_hash: hash, ai_response_json: JSON.stringify(result), created_at });
-    const body: AIAnalysisResponse = { result, cached: false, created_at, mock: isMock() };
+    const body: AIAnalysisResponse = { result, cached: false, created_at, mock: isMockAi() };
     return json(body);
   } catch (e) {
     if (e instanceof HttpError) return errorResponse(e.status, e.message);

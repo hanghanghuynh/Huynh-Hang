@@ -78,10 +78,10 @@ describe("evaluatePosition — Tích sản", () => {
     expect(evaluatePosition(lt(), mkt(), fa({ pe: 20, pe_5y_avg: 11 })).status).toBe("BLUE");
   });
   it("ROE thấp => ORANGE", () => {
-    expect(evaluatePosition(lt(), mkt(), fa({ roe: 6 })).status).toBe("ORANGE");
+    expect(evaluatePosition(lt(), mkt(), fa({ roe: 9 })).status).toBe("ORANGE");
   });
-  it("chạm stop-loss dài hạn => RED", () => {
-    expect(evaluatePosition(lt(), mkt({ price: 69 }), fa()).status).toBe("RED");
+  it("chạm mức tham chiếu stop-loss dài hạn => KHÔNG đỏ (chỉ cam)", () => {
+    expect(evaluatePosition(lt(), mkt({ price: 69 }), fa()).status).toBe("ORANGE");
   });
 });
 
@@ -118,9 +118,11 @@ describe("dữ liệu thiếu (null) — không crash, không tính sai", () => 
 });
 
 describe("vàng/trái phiếu", () => {
-  it("vàng chạm cắt lỗ => RED", () => {
+  it("vàng thủng giá cắt lỗ => vẫn Nắm giữ (không áp cắt lỗ ngắn hạn)", () => {
     const g = pos({ ticker: "SJC", asset_type: "GOLD", stop_loss: 100 });
-    expect(evaluatePosition(g, mkt({ ticker: "SJC", price: 99 }), null).status).toBe("RED");
+    const e = evaluatePosition(g, mkt({ ticker: "SJC", price: 99 }), null);
+    expect(e.status).toBe("GREEN");
+    expect(e.reason_codes).toContain("HOLD");
   });
   it("trái phiếu có lãi => GREEN", () => {
     const b = pos({ ticker: "FUEVFVND", asset_type: "BOND", stop_loss: null, target_price: null });

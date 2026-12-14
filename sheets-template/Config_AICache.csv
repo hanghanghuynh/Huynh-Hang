@@ -1,0 +1,12 @@
+key,value,,ticker,signal_hash,ai_response_json,created_at
+total_nav,500000000,,,,,
+start_date,2026-01-01,,,,,
+target_stock,50,,,,,
+target_bond,35,,,,,
+target_gold,15,,,,,
+risk_per_trade_pct,1.25,,,,,
+max_position_pct,15,,,,,
+max_sector_pct,30,,,,,
+drift_threshold_pct,5,,,,,
+target_return_low,10,,,,,
+target_return_high,12,,,,,

@@ -1,0 +1,2 @@
+ticker,price,change_pct,volume,avg_vol_20,ma20,ma50,ma200,rsi14,macd,atr14,updated_at
+VNINDEX,1662.02,-0.35,850000000,820000000,1674,1710,1580,43,-5,18,2026-12-14T11:30:00+07:00

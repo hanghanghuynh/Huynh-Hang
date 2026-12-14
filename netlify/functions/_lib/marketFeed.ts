@@ -246,7 +246,7 @@ export async function fetchLiveCandles(ticker: string): Promise<Candle[]> {
     if (t === "SJC") bars = (await fetchSjcGold()).bars;
     else if (YAHOO_SYMBOLS[t]) bars = await fetchYahooBars(t, "6mo");
     else if (/^[A-Z]{3}$/.test(t) || INDEX_TICKERS.has(t)) bars = await fetchVnDirectBars(t);
-    return bars.slice(-120).map(({ time, open, high, low, close }) => ({ time, open, high, low, close }));
+    return bars.slice(-250).map(({ time, open, high, low, close, volume }) => ({ time, open, high, low, close, volume }));
   } catch {
     return [];
   }

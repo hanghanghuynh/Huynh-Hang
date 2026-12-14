@@ -1,4 +1,4 @@
-﻿/** Schema dùng chung giữa frontend (src) và backend (netlify/functions). */
+/** Schema dùng chung giữa frontend (src) và backend (netlify/functions). */
 
 export type AssetType = "STOCK" | "GOLD" | "BOND";
 export type Strategy = "SWING" | "LONG_TERM";
@@ -224,6 +224,7 @@ export interface Candle {
   high: number;
   low: number;
   close: number;
+  volume?: number;
 }
 
 /** Toàn bộ dữ liệu app tải một lần */
@@ -236,6 +237,7 @@ export interface AppData {
   transactions: Transaction[];
   config: AppConfig;
   mock: boolean;
+  sync: SyncInfo;
 }
 
 export const MACRO_TICKERS = [
@@ -247,3 +249,126 @@ export const MACRO_TICKERS = [
   { ticker: "SJC", label: "Vàng SJC" },
 ] as const;
 
+
+/* ================= V2 ================= */
+
+export interface SyncInfo {
+  /** `sheets` = đang đọc/ghi Google Sheets thật; `mock` = dữ liệu mẫu trong bộ nhớ. */
+  mode: "sheets" | "mock";
+  /** Lý do dùng mock (thiếu cấu hình hoặc MOCK_MODE=true). */
+  reason?: string;
+}
+
+/** Tab `ScreenerPool` — rổ mã đầu ngành để Radar chấm điểm FA+TA. */
+export interface ScreenerRow {
+  ticker: string;
+  sector_type: "BANK" | "NON_BANK";
+  name: string;
+  roe: number | null; // %
+  cfo_to_profit: number | null;
+  debt_to_equity: number | null;
+  pe: number | null;
+  pe_5y_avg: number | null;
+  pb: number | null;
+  pb_5y_avg: number | null;
+  npl: number | null; // % nợ xấu (ngân hàng)
+  profit_growth: number | null; // % tăng trưởng LNST
+  updated_at: string;
+}
+
+export type RegimeKind = "UPTREND" | "SIDEWAY" | "DOWNTREND" | "UNKNOWN";
+
+export interface MarketRegime {
+  regime: RegimeKind;
+  label: string;
+  macro_pressure: boolean;
+  reasons: string[];
+  playbook: {
+    cash_bond_range: [number, number]; // % tiền mặt/trái phiếu khuyến nghị
+    swing: string;
+    long_term: string;
+    gold_bond: string;
+  };
+}
+
+export type ActionLabel = "BÁN CẮT LỖ" | "CHỐT LỜI 1 PHẦN" | "MUA THĂM DÒ" | "GHIM HÀNG" | "TÁI CÂN BẰNG" | "CHỜ";
+
+export interface ActionItem {
+  priority: 1 | 2 | 3;
+  label: ActionLabel;
+  ticker: string | null;
+  title: string;
+  detail: string;
+  price: number | null;
+  qty: number | null;
+  amount: number | null;
+}
+
+export interface TakeProfitScenario {
+  sell_qty: number;
+  sell_fraction_pct: number;
+  price: number;
+  proceeds: number;
+  locked_profit: number;
+  remaining_qty: number;
+  trailing_stop: number;
+  text: string;
+}
+
+export interface AveragingScenario {
+  add_qty: number;
+  add_amount: number;
+  price: number;
+  new_avg_price: number;
+  new_qty: number;
+  new_weight_pct: number;
+  within_cap: boolean;
+  text: string;
+}
+
+export type TaSignalType = "BREAKOUT" | "PULLBACK" | "RSI_DIVERGENCE" | "BREAKDOWN";
+
+export interface TaSignal {
+  type: TaSignalType;
+  time: string;
+  side: "BUY" | "SELL" | "WARN";
+  title: string;
+  reason: string;
+}
+
+export interface TradePlan {
+  action: "MUA THĂM DÒ" | "CHỜ MUA";
+  strategy: Strategy;
+  zone_low: number;
+  zone_high: number;
+  entry: number;
+  stop_loss: number;
+  target: number;
+  rr: number;
+  max_qty: number;
+  first_tranche_qty: number;
+  position_value: number;
+  warnings: string[];
+}
+
+export interface RadarPick {
+  ticker: string;
+  name: string;
+  sector_type: "BANK" | "NON_BANK";
+  score: number;
+  fa_checks: { label: string; value: number | null; rule: string; pass: boolean | null }[];
+  fa_pass: number;
+  fa_total: number;
+  reasons: string[];
+  plan: TradePlan;
+  price: number | null;
+}
+
+export type Sentiment = "Tích cực" | "Trung tính" | "Tiêu cực";
+
+export interface MorningBrief {
+  impacts: { asset: "Cổ phiếu" | "Vàng" | "Trái phiếu"; tone: Sentiment; text: string }[];
+  holding_news: { ticker: string; title: string; url: string; source: string; sentiment: Sentiment; published_at: string }[];
+}
+
+export type AdjustmentKind = "SPLIT" | "STOCK_DIVIDEND" | "CASH_DIVIDEND";

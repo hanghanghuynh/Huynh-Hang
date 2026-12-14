@@ -1,4 +1,15 @@
-import type { AIAnalysisRequestPayload, AIAnalysisResponse, AppConfig, AppData, Candle, Position, WatchItem } from "../types/investment";
+import type {
+  AIAnalysisRequestPayload,
+  AIAnalysisResponse,
+  AdjustmentKind,
+  AppConfig,
+  AppData,
+  Candle,
+  MarketData,
+  Position,
+  ScreenerRow,
+  WatchItem,
+} from "../types/investment";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -18,11 +29,13 @@ export const api = {
   login: (pin: string) => request<{ authenticated: boolean }>("/api/auth", { method: "POST", body: JSON.stringify({ pin }) }),
   logout: () => request<{ ok: boolean }>("/api/auth", { method: "DELETE" }),
   loadAll: () => request<AppData>("/api/sheets?resource=all"),
+  screener: () => request<{ pool: ScreenerRow[]; marketdata: MarketData[] }>("/api/sheets?resource=screener"),
   candles: (ticker: string) => request<{ candles: Candle[] }>(`/api/sheets?resource=candles&ticker=${encodeURIComponent(ticker)}`).then((r) => r.candles),
   act: (body: object) => request<{ result: unknown }>("/api/sheets", { method: "POST", body: JSON.stringify(body) }),
   upsertPosition: (data: Omit<Position, "id"> & { id?: string }) => api.act({ action: "upsert_position", data }),
   deletePosition: (id: string) => api.act({ action: "delete_position", id }),
   closePosition: (id: string, price: number, qty: number | undefined, reason: string) => api.act({ action: "close_position", id, price, qty, reason }),
+  adjustPosition: (id: string, kind: AdjustmentKind, value: number) => api.act({ action: "adjust_position", id, kind, value }),
   upsertWatch: (data: WatchItem) => api.act({ action: "upsert_watch", data }),
   deleteWatch: (ticker: string) => api.act({ action: "delete_watch", ticker }),
   setConfig: (data: Partial<Omit<AppConfig, "nav_history">>) => api.act({ action: "set_config", data }),

@@ -43,7 +43,7 @@ export default function LoginScreen({ onSuccess, mock }: { onSuccess: () => void
         />
         {err && <p className="text-center text-sm text-rose-400" role="alert">{err}</p>}
         <button className="btn-primary w-full" disabled={busy || pin.length === 0}>{busy ? "Đang kiểm tra…" : "Đăng nhập"}</button>
-        {mock && <p className="text-center text-xs text-amber-400">MOCK_MODE: PIN mặc định 1234 (nếu chưa đặt APP_PIN_HASH)</p>}
+        {mock && <p className="text-center text-xs text-amber-400">Chế độ MOCK: PIN mặc định 1234 (nếu chưa cấu hình APP_PIN / APP_PIN_HASH)</p>}
       </form>
     </div>
   );

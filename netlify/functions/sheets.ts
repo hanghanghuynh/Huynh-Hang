@@ -13,6 +13,9 @@ export default async (req: Request): Promise<Response> => {
     if (req.method === "GET") {
       const resource = url.searchParams.get("resource") ?? "all";
       if (resource === "all") return json(await store.loadAll());
+      if (resource === "screener") {
+        return json(await store.loadScreener());
+      }
       if (resource === "candles") {
         const t = (url.searchParams.get("ticker") ?? "").toUpperCase();
         if (!/^[A-Z0-9._-]{1,20}$/.test(t)) return errorResponse(400, "Mã không hợp lệ.");

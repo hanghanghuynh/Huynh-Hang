@@ -1,6 +1,20 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
-export const isMock = (): boolean => (process.env.MOCK_MODE ?? "").toLowerCase() === "true";
+export const hasGoogleConfig = (): boolean =>
+  Boolean(process.env.GOOGLE_CLIENT_EMAIL && process.env.GOOGLE_PRIVATE_KEY && process.env.GOOGLE_SHEET_ID);
+
+/**
+ * Chế độ dữ liệu: mặc định dùng Google Sheets thật khi đã cấu hình đủ biến môi trường.
+ * Chỉ lùi về dữ liệu MẪU khi MOCK_MODE=true hoặc thiếu cấu hình Google Sheets.
+ */
+export function getDataMode(): { mode: "sheets" | "mock"; reason?: string } {
+  if ((process.env.MOCK_MODE ?? "").toLowerCase() === "true") return { mode: "mock", reason: "MOCK_MODE=true (chế độ dữ liệu mẫu được bật thủ công)" };
+  if (!hasGoogleConfig()) return { mode: "mock", reason: "Thiếu cấu hình Google Sheets (GOOGLE_SHEET_ID / GOOGLE_CLIENT_EMAIL / GOOGLE_PRIVATE_KEY)" };
+  return { mode: "sheets" };
+}
+export const isMock = (): boolean => getDataMode().mode === "mock";
+/** AI giả lập khi chạy mock thủ công hoặc chưa có GEMINI_API_KEY. */
+export const isMockAi = (): boolean => (process.env.MOCK_MODE ?? "").toLowerCase() === "true" || !process.env.GEMINI_API_KEY;
 
 export const json = (data: unknown, status = 200, headers: Record<string, string> = {}): Response =>
   new Response(JSON.stringify(data), {

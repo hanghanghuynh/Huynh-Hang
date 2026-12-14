@@ -5,6 +5,8 @@ import { MACRO_TICKERS } from "../types/investment";
 import { fmtNum, fmtPct, pnlClass } from "../lib/format";
 import type { Model } from "../lib/model";
 import EvidenceCard from "./EvidenceCard";
+import MarketRegimeCard from "./MarketRegimeCard";
+import MorningBriefCard from "./MorningBriefCard";
 
 type SubTab = "signals" | "sources" | "training";
 
@@ -26,6 +28,9 @@ export default function MarketTab({ model, focus }: { model: Model; focus: strin
 
   return (
     <div className="space-y-4">
+      <MorningBriefCard brief={model.morningBrief} />
+      <MarketRegimeCard regime={model.regime} />
+
       <div className="no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-4 pb-1" aria-label="Chỉ số vĩ mô">
         {MACRO_TICKERS.map((m) => {
           const d = model.marketBy[m.ticker];

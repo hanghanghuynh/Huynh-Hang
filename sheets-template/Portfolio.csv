@@ -1,0 +1,4 @@
+id,ticker,asset_type,strategy,exchange,buy_date,avg_price,qty,stop_loss,target_price,thesis,status
+p01,FPT,STOCK,LONG_TERM,HOSE,2025-07-10,40000,1500,36000,70000,"Công nghệ + AI, tăng trưởng LNST 18-20%/năm.",OPEN
+p02,SJC,GOLD,LONG_TERM,OTHER,2025-09-20,125000000,2,,,"Phòng thủ lạm phát (đơn vị: lượng).",OPEN
+p03,DCBF,BOND,LONG_TERM,OTHER,2025-08-01,12800,20000,,,"Quỹ trái phiếu — dòng tiền ổn định.",OPEN

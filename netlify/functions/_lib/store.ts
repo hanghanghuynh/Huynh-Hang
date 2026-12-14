@@ -4,7 +4,7 @@
  */
 import { google, type sheets_v4 } from "googleapis";
 import { z } from "zod";
-import { computeClose } from "../../../src/core/ruleEngine";
+import { computeClose, computePositionAdjustment } from "../../../src/core/ruleEngine";
 import {
   mockCandles,
   mockConfig,
@@ -12,6 +12,7 @@ import {
   mockMarketData,
   mockNews,
   mockPortfolio,
+  mockScreener,
   mockTransactions,
   mockWatchlist,
 } from "../../../src/data/mockData";
@@ -26,10 +27,12 @@ import {
   type NavPoint,
   type NewsItem,
   type Position,
+  type ScreenerRow,
+  type AdjustmentKind,
   type Transaction,
   type WatchItem,
 } from "../../../src/types/investment";
-import { isMock } from "./common";
+import { getDataMode, isMock } from "./common";
 import { fetchLiveCandles, fetchLiveMarketBatch } from "./marketFeed";
 import { fetchLiveNews } from "./newsFeed";
 import type { SheetAction } from "./schemas";
@@ -46,6 +49,8 @@ export interface Store {
   getCache(ticker: string, hash: string, maxAgeMs: number): Promise<AICacheRow | null>;
   putCache(row: AICacheRow): Promise<void>;
   getCandles(ticker: string): Promise<Candle[]>;
+  loadScreener(): Promise<{ pool: ScreenerRow[]; marketdata: MarketData[] }>;
+  adjustPosition(id: string, kind: AdjustmentKind, value: number): Promise<Position>;
 }
 
 export class HttpError extends Error {
@@ -117,8 +122,26 @@ class MockStore implements Store {
       transactions: this.transactions,
       config: this.config,
       mock: true,
+      sync: getDataMode(),
     });
     return enrichWithLiveData(base);
+  }
+  async loadScreener(): Promise<{ pool: ScreenerRow[]; marketdata: MarketData[] }> {
+    const pool = structuredClone(mockScreener);
+    const live = await fetchLiveMarketBatch(pool.map((p) => p.ticker)).catch(() => []);
+    const map = new Map<string, MarketData>(mockMarketData.map((m) => [m.ticker.toUpperCase(), structuredClone(m)]));
+    for (const m of live) if (m.price !== null) map.set(m.ticker.toUpperCase(), m);
+    const tickers = new Set(pool.map((p) => p.ticker.toUpperCase()));
+    return { pool, marketdata: [...map.values()].filter((m) => tickers.has(m.ticker.toUpperCase())) };
+  }
+  async adjustPosition(id: string, kind: AdjustmentKind, value: number): Promise<Position> {
+    const p = this.portfolio.find((x) => x.id === id);
+    if (!p) throw new HttpError(404, "Không tìm thấy vị thế.");
+    const adj = computePositionAdjustment(p, kind, value);
+    if (!adj) throw new HttpError(400, "Thông số điều chỉnh không hợp lệ.");
+    p.avg_price = adj.avg_price;
+    p.qty = adj.qty;
+    return p;
   }
   async upsertPosition(p: Omit<Position, "id"> & { id?: string }): Promise<Position> {
     const idx = p.id ? this.portfolio.findIndex((x) => x.id === p.id) : -1;
@@ -200,6 +223,7 @@ const SPECS = {
   Fundamentals: [["ticker", "s"], ["period", "s"], ["cfo", "nn"], ["net_profit", "nn"], ["cfo_to_profit", "nn"], ["roe", "nn"], ["debt_to_equity", "nn"], ["pe", "nn"], ["pe_5y_avg", "nn"], ["pb", "nn"], ["div_yield", "nn"]],
   News_Macro: [["published_at", "s"], ["source", "s"], ["title", "s"], ["related_tickers", "list"], ["url", "s"], ["category", "s"]],
   Transactions: [["id", "s"], ["ticker", "s"], ["strategy", "s"], ["action", "s"], ["date", "d"], ["price", "n"], ["qty", "n"], ["pnl_vnd", "nn"], ["pnl_pct", "nn"], ["reason", "s"]],
+  ScreenerPool: [["ticker", "s"], ["sector_type", "s"], ["name", "s"], ["roe", "nn"], ["cfo_to_profit", "nn"], ["debt_to_equity", "nn"], ["pe", "nn"], ["pe_5y_avg", "nn"], ["pb", "nn"], ["pb_5y_avg", "nn"], ["npl", "nn"], ["profit_growth", "nn"], ["updated_at", "s"]],
 } as const satisfies Record<string, Spec>;
 
 type TabName = keyof typeof SPECS;
@@ -250,6 +274,7 @@ class GoogleStore implements Store {
   private api: sheets_v4.Sheets;
   private id: string;
   private sheetIds: Map<string, number> | null = null;
+  private readyPromise: Promise<void> | null = null;
 
   constructor() {
     const email = process.env.GOOGLE_CLIENT_EMAIL;
@@ -259,6 +284,43 @@ class GoogleStore implements Store {
     const auth = new google.auth.JWT({ email, key: key.replace(/\\n/g, "\n"), scopes: ["https://www.googleapis.com/auth/spreadsheets"] });
     this.api = google.sheets({ version: "v4", auth });
     this.id = id;
+  }
+
+  /** Tự tạo các tab còn thiếu (kèm tiêu đề; ScreenerPool được nạp dữ liệu mẫu) — chạy 1 lần mỗi instance. */
+  private ready(): Promise<void> {
+    return (this.readyPromise ??= this.ensureTabs().catch((e) => {
+      this.readyPromise = null;
+      throw e;
+    }));
+  }
+  private async ensureTabs(): Promise<void> {
+    const r = await this.api.spreadsheets.get({ spreadsheetId: this.id, fields: "sheets.properties(sheetId,title)" });
+    const have = new Set((r.data.sheets ?? []).map((s) => s.properties?.title ?? ""));
+    const required = [...Object.keys(SPECS), CONFIG_TAB];
+    const missing = required.filter((t) => !have.has(t));
+    if (missing.length === 0) return;
+    await this.api.spreadsheets.batchUpdate({
+      spreadsheetId: this.id,
+      requestBody: { requests: missing.map((title) => ({ addSheet: { properties: { title } } })) },
+    });
+    this.sheetIds = null;
+    for (const tab of missing) {
+      if (tab === CONFIG_TAB) {
+        const rows: (string | number)[][] = [["key", "value", "", "ticker", "signal_hash", "ai_response_json", "created_at"]];
+        Object.entries({ ...CONFIG_DEFAULTS, total_nav: 500_000_000 }).forEach(([k, v], i) => {
+          const row = (rows[i + 1] ??= []);
+          row[0] = k;
+          row[1] = v as string | number;
+        });
+        await this.writeRange(`${CONFIG_TAB}!A1:G${rows.length}`, rows);
+      } else {
+        const spec = SPECS[tab as TabName];
+        await this.writeRange(`${tab}!A1`, [spec.map(([n]) => n)]);
+        if (tab === "ScreenerPool") {
+          await this.writeRange(`ScreenerPool!A2`, mockScreener.map((row) => objToRow(SPECS.ScreenerPool, row)));
+        }
+      }
+    }
   }
 
   private async read(range: string): Promise<unknown[][]> {
@@ -326,7 +388,33 @@ class GoogleStore implements Store {
     await this.writeRange(`${CONFIG_TAB}!A${row}:B${row}`, [[key, value]]);
   }
 
+  async loadScreener(): Promise<{ pool: ScreenerRow[]; marketdata: MarketData[] }> {
+    await this.ready();
+    const [pool, storedMd] = await Promise.all([
+      this.readTab<ScreenerRow>("ScreenerPool"),
+      this.readTab<MarketData>("MarketData"),
+    ]);
+    const live = await fetchLiveMarketBatch(pool.map((p) => p.ticker)).catch(() => []);
+    const map = new Map<string, MarketData>(mockMarketData.map((m) => [m.ticker.toUpperCase(), structuredClone(m)]));
+    for (const m of storedMd) if (m.price !== null) map.set(m.ticker.toUpperCase(), m);
+    for (const m of live) if (m.price !== null) map.set(m.ticker.toUpperCase(), m);
+    const tickers = new Set(pool.map((p) => p.ticker.toUpperCase()));
+    return { pool, marketdata: [...map.values()].filter((m) => tickers.has(m.ticker.toUpperCase())) };
+  }
+  async adjustPosition(id: string, kind: AdjustmentKind, value: number): Promise<Position> {
+    await this.ready();
+    const all = await this.readTab<Position>("Portfolio");
+    const p = all.find((x) => x.id === id);
+    if (!p) throw new HttpError(404, "Không tìm thấy vị thế.");
+    const adj = computePositionAdjustment(p, kind, value);
+    if (!adj) throw new HttpError(400, "Thông số điều chỉnh không hợp lệ.");
+    const updated: Position = { ...p, avg_price: adj.avg_price, qty: adj.qty };
+    const row = await this.findRow("Portfolio", "id", id);
+    await this.writeRange(`Portfolio!A${row}`, [objToRow(SPECS.Portfolio, updated)]);
+    return updated;
+  }
   async loadAll(): Promise<AppData> {
+    await this.ready();
     const [portfolio, watchlist, marketdata, fundamentals, news, transactions, config] = await Promise.all([
       this.readTab<Position>("Portfolio"),
       this.readTab<WatchItem>("Watchlist"),
@@ -337,9 +425,10 @@ class GoogleStore implements Store {
       this.readConfig(),
     ]);
     news.sort((a, b) => b.published_at.localeCompare(a.published_at));
-    return enrichWithLiveData({ portfolio, watchlist, marketdata, fundamentals, news: news.slice(0, 200), transactions, config, mock: false });
+    return enrichWithLiveData({ portfolio, watchlist, marketdata, fundamentals, news: news.slice(0, 200), transactions, config, mock: false, sync: { mode: "sheets" } });
   }
   async upsertPosition(p: Omit<Position, "id"> & { id?: string }): Promise<Position> {
+    await this.ready();
     if (p.id) {
       const row = await this.findRow("Portfolio", "id", p.id);
       if (row < 0) throw new HttpError(404, "Không tìm thấy vị thế.");
@@ -353,11 +442,13 @@ class GoogleStore implements Store {
     return created;
   }
   async deletePosition(id: string): Promise<void> {
+    await this.ready();
     const row = await this.findRow("Portfolio", "id", id);
     if (row < 0) throw new HttpError(404, "Không tìm thấy vị thế.");
     await this.deleteRow("Portfolio", row);
   }
   async closePosition(id: string, price: number, qty: number | undefined, reason: string, date: string): Promise<Transaction> {
+    await this.ready();
     const all = await this.readTab<Position>("Portfolio");
     const p = all.find((x) => x.id === id);
     if (!p) throw new HttpError(404, "Không tìm thấy vị thế.");
@@ -371,26 +462,31 @@ class GoogleStore implements Store {
     return tx;
   }
   async upsertWatch(w: WatchItem): Promise<WatchItem> {
+    await this.ready();
     const row = await this.findRow("Watchlist", "ticker", w.ticker);
     if (row >= 0) await this.writeRange(`Watchlist!A${row}`, [objToRow(SPECS.Watchlist, w)]);
     else await this.appendRow("Watchlist", w);
     return w;
   }
   async deleteWatch(ticker: string): Promise<void> {
+    await this.ready();
     const row = await this.findRow("Watchlist", "ticker", ticker);
     if (row >= 0) await this.deleteRow("Watchlist", row);
   }
   async setConfig(patch: Partial<Omit<AppConfig, "nav_history">>): Promise<AppConfig> {
+    await this.ready();
     for (const [k, v] of Object.entries(patch)) if (v !== undefined) await this.writeConfigKey(k, v as string | number);
     return this.readConfig();
   }
   async snapshotNav(date: string, nav: number): Promise<void> {
+    await this.ready();
     const cfg = await this.readConfig();
     const h = cfg.nav_history.filter((p) => p.date !== date);
     h.push({ date, nav: Math.round(nav) });
     await this.writeConfigKey("nav_history", JSON.stringify(h.slice(-MAX_NAV_POINTS)));
   }
   async getCache(ticker: string, hash: string, maxAgeMs: number): Promise<AICacheRow | null> {
+    await this.ready();
     const rows = await this.read(`${CONFIG_TAB}!D2:G`);
     const parsed: AICacheRow[] = rows
       .filter((r) => r[0])
@@ -398,6 +494,7 @@ class GoogleStore implements Store {
     return findFreshCache(parsed, ticker, hash, maxAgeMs);
   }
   async putCache(row: AICacheRow): Promise<void> {
+    await this.ready();
     const col = await this.read(`${CONFIG_TAB}!D2:D`);
     const r = col.length + 2;
     await this.writeRange(`${CONFIG_TAB}!D${r}:G${r}`, [[row.ticker, row.signal_hash, row.ai_response_json, row.created_at]]);
@@ -417,6 +514,8 @@ export function getStore(): Store {
   return (googleSingleton ??= new GoogleStore());
 }
 
+export const dataSyncInfo = (): { mode: "sheets" | "mock"; reason?: string } => getDataMode();
+
 export async function applyAction(store: Store, a: SheetAction): Promise<unknown> {
   switch (a.action) {
     case "upsert_position":
@@ -425,6 +524,8 @@ export async function applyAction(store: Store, a: SheetAction): Promise<unknown
       return store.deletePosition(a.id).then(() => ({ ok: true }));
     case "close_position":
       return store.closePosition(a.id, a.price, a.qty, a.reason, a.date ?? today());
+    case "adjust_position":
+      return store.adjustPosition(a.id, a.kind, a.value);
     case "upsert_watch":
       return store.upsertWatch(a.data);
     case "delete_watch":

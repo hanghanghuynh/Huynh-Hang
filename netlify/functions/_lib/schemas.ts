@@ -63,6 +63,7 @@ export const actionSchema = z.discriminatedUnion("action", [
     reason: text(300),
     date: date.optional(),
   }),
+  z.object({ action: z.literal("adjust_position"), id: z.string().min(1).max(40), kind: z.enum(["SPLIT", "STOCK_DIVIDEND", "CASH_DIVIDEND"]), value: z.number().finite().positive() }),
   z.object({ action: z.literal("upsert_watch"), data: watchSchema }),
   z.object({ action: z.literal("delete_watch"), ticker }),
   z.object({ action: z.literal("set_config"), data: configPatchSchema }),

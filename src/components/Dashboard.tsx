@@ -2,7 +2,9 @@ import { AlertTriangle, ArrowRight, Eye, Flame, ShieldAlert, Target } from "luci
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Model } from "../lib/model";
 import { fmtCompact, fmtPct, pnlClass, STATUS_STYLE } from "../lib/format";
-import type { AlertItem } from "../types/investment";
+import type { ActionItem, AlertItem } from "../types/investment";
+import ActionChecklist from "./ActionChecklist";
+import MarketRegimeCard from "./MarketRegimeCard";
 
 const ICON: Record<AlertItem["kind"], JSX.Element> = {
   STOP_LOSS: <ShieldAlert size={18} />,
@@ -34,8 +36,16 @@ export function AlertBox({ alerts, onOpen }: { alerts: AlertItem[]; onOpen: (a: 
   );
 }
 
-export default function Dashboard({ model, onOpenAlert }: { model: Model; onOpenAlert: (a: AlertItem) => void }) {
-  const { nav, allocation, drawdown, returnVs, data } = model;
+export default function Dashboard({
+  model,
+  onOpenAlert,
+  onSelectAction,
+}: {
+  model: Model;
+  onOpenAlert: (a: AlertItem) => void;
+  onSelectAction: (item: ActionItem) => void;
+}) {
+  const { nav, allocation, drawdown, returnVs, data, regime, checklist } = model;
   const cfg = data.config;
   const chart = allocation.map((r) => ({ name: r.label, "Thực tế": r.actual_pct, "Mục tiêu": r.target_pct }));
   const target = cfg.target_return_high;
@@ -44,6 +54,8 @@ export default function Dashboard({ model, onOpenAlert }: { model: Model; onOpen
 
   return (
     <div className="space-y-4">
+      <ActionChecklist items={checklist} onSelect={onSelectAction} />
+      <MarketRegimeCard regime={regime} />
       <AlertBox alerts={model.alerts} onOpen={onOpenAlert} />
 
       <section className="card space-y-3">

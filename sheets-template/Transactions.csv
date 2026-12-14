@@ -1,0 +1,2 @@
+id,ticker,strategy,action,date,price,qty,pnl_vnd,pnl_pct,reason
+t01,FPT,LONG_TERM,BUY,2025-07-10,40000,1500,,,"Mở vị thế"
