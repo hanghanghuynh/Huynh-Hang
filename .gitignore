@@ -10,3 +10,4 @@ dist
 *credentials*.json
 .DS_Store
 Thumbs.db
+push-github.bat
