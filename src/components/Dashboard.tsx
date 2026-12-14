@@ -88,16 +88,16 @@ export default function Dashboard({ model, onOpenAlert }: { model: Model; onOpen
 
       <section className="card space-y-3">
         <h2 className="text-sm font-bold">Tỷ trọng: thực tế vs mục tiêu</h2>
-        <div className="h-56 w-full">
-          <ResponsiveContainer>
-            <BarChart data={chart} margin={{ left: -20, right: 8, top: 8 }}>
+        <div className="h-56 w-full min-w-0 overflow-hidden">
+          <ResponsiveContainer width="100%" height={224}>
+            <BarChart data={chart} margin={{ left: -16, right: 8, top: 8, bottom: 0 }} barGap={4}>
               <CartesianGrid strokeDasharray="3 3" stroke="#26325a" />
-              <XAxis dataKey="name" tick={{ fill: "#94a3b8", fontSize: 11 }} />
-              <YAxis tick={{ fill: "#94a3b8", fontSize: 11 }} unit="%" />
+              <XAxis dataKey="name" tick={{ fill: "#94a3b8", fontSize: 11 }} interval={0} />
+              <YAxis tick={{ fill: "#94a3b8", fontSize: 11 }} unit="%" domain={[0, 100]} />
               <Tooltip contentStyle={{ background: "#121a30", border: "1px solid #26325a", borderRadius: 12 }} formatter={(v: number) => `${v}%`} />
               <Legend wrapperStyle={{ fontSize: 12 }} />
-              <Bar dataKey="Thực tế" fill="#34d399" radius={[6, 6, 0, 0]} />
-              <Bar dataKey="Mục tiêu" fill="#64748b" radius={[6, 6, 0, 0]} />
+              <Bar dataKey="Thực tế" fill="#34d399" radius={[6, 6, 0, 0]} maxBarSize={28} />
+              <Bar dataKey="Mục tiêu" fill="#64748b" radius={[6, 6, 0, 0]} maxBarSize={28} />
             </BarChart>
           </ResponsiveContainer>
         </div>

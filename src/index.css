@@ -22,3 +22,5 @@ body {
   .chip-on { @apply border-emerald-500 bg-emerald-500/15 text-emerald-300; }
 }
 .pb-safe { padding-bottom: calc(env(safe-area-inset-bottom) + 4.5rem); }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }

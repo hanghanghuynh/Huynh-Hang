@@ -26,7 +26,7 @@ export default function MarketTab({ model, focus }: { model: Model; focus: strin
 
   return (
     <div className="space-y-4">
-      <div className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1" aria-label="Chỉ số vĩ mô">
+      <div className="no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-4 pb-1" aria-label="Chỉ số vĩ mô">
         {MACRO_TICKERS.map((m) => {
           const d = model.marketBy[m.ticker];
           return (
@@ -39,7 +39,7 @@ export default function MarketTab({ model, focus }: { model: Model; focus: strin
         })}
       </div>
 
-      <div className="flex gap-2 overflow-x-auto pb-1" role="tablist">
+      <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1" role="tablist">
         <button role="tab" aria-selected={sub === "signals"} onClick={() => setSub("signals")} className={`chip gap-1.5 whitespace-nowrap ${sub === "signals" ? "chip-on" : ""}`}>
           <LineChart size={14} /> Phân tích & Tin tức
         </button>
@@ -74,7 +74,7 @@ export default function MarketTab({ model, focus }: { model: Model; focus: strin
             </ul>
           </section>
 
-          <div className="flex gap-2 overflow-x-auto pb-1">
+          <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
             <button className={`chip whitespace-nowrap ${selected === null ? "chip-on" : ""}`} onClick={() => setSelected(null)}>Tất cả</button>
             {tickers.map((t) => (
               <button key={t} className={`chip whitespace-nowrap ${selected === t ? "chip-on" : ""}`} onClick={() => setSelected(t)}>{t}</button>

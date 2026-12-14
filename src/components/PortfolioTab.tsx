@@ -40,7 +40,7 @@ export default function PortfolioTab({ model, reload }: { model: Model; reload: 
 
   return (
     <div className="space-y-4">
-      <div className="flex gap-2 overflow-x-auto pb-1" role="tablist">
+      <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1" role="tablist">
         {FILTERS.map((f) => (
           <button key={f.key} role="tab" aria-selected={filter === f.key} onClick={() => setFilter(f.key)} className={`chip whitespace-nowrap ${filter === f.key ? "chip-on" : ""}`}>
             {f.label} ({model.rows.filter((r) => inFilter(r, f.key)).length})
