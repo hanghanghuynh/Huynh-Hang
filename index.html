@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1020" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <title>Quản trị Danh mục Đầu tư</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      if (location.protocol === "file:") {
+        document.body.style.cssText = "background:#0b1020;color:#e2e8f0;font-family:system-ui;padding:24px;line-height:1.6";
+        document.body.innerHTML =
+          "<h2>Không thể mở trực tiếp file index.html</h2><p>Ứng dụng cần chạy qua máy chủ. Hãy chạy <b>start.bat</b> (hoặc <code>npm run dev</code>) rồi mở <b>http://localhost:5173</b>.</p>";
+      }
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
