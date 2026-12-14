@@ -12,8 +12,10 @@ import {
   computeSupport,
   computeTakeProfitScenario,
   detectTaSignals,
+  evaluateFundamentals,
   evaluatePosition,
   evaluateWatch,
+  faChecks,
   hasMaterialNegativeNews,
   pickRadar,
   scoreRadarCandidate,
@@ -334,5 +336,36 @@ describe("computeAllocation + REBALANCE context", () => {
     expect(gold.drift_pct).toBe(0);
     const e = evaluatePosition(positions[0]!, marketBy.SJC, null, { assetDriftPct: 9 });
     expect(e.status).toBe("BLUE");
+  });
+});
+
+describe("Đánh giá FA (evaluateFundamentals & faChecks)", () => {
+  it("thiếu FA => recommendation 'Thiếu dữ liệu FA', score 0", () => {
+    const r = evaluateFundamentals(null);
+    expect(r.recommendation).toBe("Thiếu dữ liệu FA");
+    expect(r.score).toBe(0);
+  });
+  it("FA khỏe + định giá rẻ => Tích sản tốt", () => {
+    const r = evaluateFundamentals(fa({ roe: 24, cfo_to_profit: 1.1, debt_to_equity: 0.5, pe: 10, pe_5y_avg: 15 }));
+    expect(r.valuation).toBe("Rẻ");
+    expect(r.recommendation).toBe("Tích sản tốt");
+    expect(r.score).toBe(100);
+  });
+  it("định giá đắt (P/E > 1.3x TB5N) => Cảnh báo định giá cao", () => {
+    const r = evaluateFundamentals(fa({ roe: 20, cfo_to_profit: 1.0, debt_to_equity: 0.6, pe: 22, pe_5y_avg: 14 }));
+    expect(r.valuation).toBe("Đắt");
+    expect(r.recommendation).toBe("Cảnh báo định giá cao");
+  });
+  it("gãy dòng tiền (CFO/LNST < 0.8) => Gãy FA cần hạ tỷ trọng", () => {
+    const r = evaluateFundamentals(fa({ roe: 18, cfo_to_profit: 0.5, debt_to_equity: 0.5 }));
+    expect(r.recommendation).toBe("Gãy FA cần hạ tỷ trọng");
+  });
+  it("ngân hàng dùng NPL thay Nợ/VCSH trong faChecks và evaluateFundamentals", () => {
+    const bankFa = fa({ roe: 17.5, cfo_to_profit: 1.2, debt_to_equity: 9.5, npl: 0.71, pe: 9.6, pe_5y_avg: 14.3 });
+    const checks = faChecks(bankFa, true);
+    expect(checks.some((c) => c.key === "npl" && c.pass === true)).toBe(true);
+    const r = evaluateFundamentals(bankFa, true);
+    expect(r.is_bank).toBe(true);
+    expect(r.recommendation).toBe("Tích sản tốt");
   });
 });

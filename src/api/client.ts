@@ -28,7 +28,7 @@ export const api = {
   session: () => request<{ authenticated: boolean; mock: boolean }>("/api/auth"),
   login: (pin: string) => request<{ authenticated: boolean }>("/api/auth", { method: "POST", body: JSON.stringify({ pin }) }),
   logout: () => request<{ ok: boolean }>("/api/auth", { method: "DELETE" }),
-  loadAll: () => request<AppData>("/api/sheets?resource=all"),
+  loadAll: (force = false) => request<AppData>(`/api/sheets?resource=all${force ? "&refresh=1" : ""}`),
   screener: () => request<{ pool: ScreenerRow[]; marketdata: MarketData[] }>("/api/sheets?resource=screener"),
   candles: (ticker: string) => request<{ candles: Candle[] }>(`/api/sheets?resource=candles&ticker=${encodeURIComponent(ticker)}`).then((r) => r.candles),
   act: (body: object) => request<{ result: unknown }>("/api/sheets", { method: "POST", body: JSON.stringify(body) }),

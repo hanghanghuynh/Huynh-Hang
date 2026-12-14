@@ -22,7 +22,7 @@ function initPortfolioSheets() {
       ["ticker", "price", "change_pct", "volume", "avg_vol_20", "ma20", "ma50", "ma200", "rsi14", "macd", "atr14", "updated_at"]
     ],
     Fundamentals: [
-      ["ticker", "period", "cfo", "net_profit", "cfo_to_profit", "roe", "debt_to_equity", "pe", "pe_5y_avg", "pb", "div_yield"]
+      ["ticker", "period", "cfo", "net_profit", "cfo_to_profit", "roe", "debt_to_equity", "pe", "pe_5y_avg", "pb", "div_yield", "npl", "updated_at"]
     ],
     News_Macro: [
       ["published_at", "source", "title", "related_tickers", "url", "category"]

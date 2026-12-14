@@ -77,8 +77,9 @@ function Shell({ mock, onLogout }: { mock: boolean; onLogout: () => void }) {
           <div className="flex shrink-0 gap-2">
             <button
               className="btn-ghost !min-h-[40px] !px-3"
-              onClick={() => { void reload(); void reloadScreener(); }}
+              onClick={() => { void reload(true); void reloadScreener(); }}
               aria-label="Tải lại"
+              title="Làm mới giá, FA & tin tức"
             >
               <RefreshCw size={16} className={loading ? "animate-spin" : ""} />
             </button>

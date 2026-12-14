@@ -21,7 +21,7 @@ export function useAppData(): {
   screenerLoading: boolean;
   error: string | null;
   syncStatus: SyncStatus;
-  reload: () => Promise<void>;
+  reload: (force?: boolean) => Promise<void>;
   reloadScreener: () => Promise<void>;
   runAction: <T>(fn: () => Promise<T>, opts?: { reloadAfter?: boolean }) => Promise<T>;
 } {
@@ -32,10 +32,10 @@ export function useAppData(): {
   const [error, setError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({ status: "idle", lastSyncedAt: null, error: null });
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (force = false) => {
     setLoading(true);
     try {
-      const loaded = await api.loadAll();
+      const loaded = await api.loadAll(force);
       setData(loaded);
       setError(null);
       setSyncStatus({ status: "synced", lastSyncedAt: nowHHMM(), error: null });

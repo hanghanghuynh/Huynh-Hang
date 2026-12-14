@@ -33,12 +33,13 @@ import {
   type WatchItem,
 } from "../../../src/types/investment";
 import { getDataMode, isMock } from "./common";
+import { fetchStaleFundamentals } from "./faFeed";
 import { fetchLiveCandles, fetchLiveMarketBatch } from "./marketFeed";
 import { fetchLiveNews } from "./newsFeed";
 import type { SheetAction } from "./schemas";
 
 export interface Store {
-  loadAll(): Promise<AppData>;
+  loadAll(forceRefresh?: boolean): Promise<AppData>;
   upsertPosition(p: Omit<Position, "id"> & { id?: string }): Promise<Position>;
   deletePosition(id: string): Promise<void>;
   closePosition(id: string, price: number, qty: number | undefined, reason: string, date: string): Promise<Transaction>;
@@ -51,6 +52,7 @@ export interface Store {
   getCandles(ticker: string): Promise<Candle[]>;
   loadScreener(): Promise<{ pool: ScreenerRow[]; marketdata: MarketData[] }>;
   adjustPosition(id: string, kind: AdjustmentKind, value: number): Promise<Position>;
+  upsertFundamentals(rows: Fundamentals[]): Promise<void>;
 }
 
 export class HttpError extends Error {
@@ -80,27 +82,42 @@ async function fetchExternalCandles(ticker: string): Promise<Candle[]> {
   return fetchLiveCandles(ticker);
 }
 
-/** Gộp giá cổ phiếu/vàng/vĩ mô & tin tức RSS mới nhất lên trên dữ liệu gốc (không ghi đè khi lỗi mạng). */
-async function enrichWithLiveData(data: AppData): Promise<AppData> {
+/** Gộp giá cổ phiếu/vàng/vĩ mô, FA cổ phiếu & tin tức RSS mới nhất lên trên dữ liệu gốc (không ghi đè khi lỗi mạng). */
+async function enrichWithLiveData(
+  data: AppData,
+  opts: { forceRefresh?: boolean; persistFa?: (rows: Fundamentals[]) => Promise<void> } = {},
+): Promise<AppData> {
+  const stockTickers = [
+    ...data.portfolio.filter((p) => p.status === "OPEN" && p.asset_type === "STOCK").map((p) => p.ticker),
+    ...data.watchlist.map((w) => w.ticker),
+  ];
   const tracked = [
     ...data.portfolio.filter((p) => p.status === "OPEN").map((p) => p.ticker),
     ...data.watchlist.map((w) => w.ticker),
   ];
   const allTickers = [...tracked, ...MACRO_TICKERS.map((m) => m.ticker)];
-  const [liveMd, liveNews] = await Promise.all([
+  const [liveMd, liveNews, liveFa] = await Promise.all([
     fetchLiveMarketBatch(allTickers).catch(() => []),
     fetchLiveNews(tracked).catch(() => []),
+    fetchStaleFundamentals(stockTickers, data.fundamentals, Boolean(opts.forceRefresh)).catch(() => []),
   ]);
+
+  if (liveFa.length > 0 && opts.persistFa) {
+    await opts.persistFa(liveFa).catch((e) => console.error("persistFa error", e));
+  }
 
   const mdMap = new Map<string, MarketData>(data.marketdata.map((m) => [m.ticker.toUpperCase(), m]));
   for (const m of liveMd) if (m.price !== null) mdMap.set(m.ticker.toUpperCase(), m);
+
+  const faMap = new Map<string, Fundamentals>(data.fundamentals.map((f) => [f.ticker.toUpperCase(), f]));
+  for (const f of liveFa) faMap.set(f.ticker.toUpperCase(), f);
 
   const newsByUrl = new Map<string, NewsItem>();
   for (const n of liveNews) newsByUrl.set(n.url, n);
   for (const n of data.news) if (!newsByUrl.has(n.url)) newsByUrl.set(n.url, n);
   const mergedNews = [...newsByUrl.values()].sort((a, b) => b.published_at.localeCompare(a.published_at)).slice(0, 120);
 
-  return { ...data, marketdata: [...mdMap.values()], news: mergedNews };
+  return { ...data, marketdata: [...mdMap.values()], fundamentals: [...faMap.values()], news: mergedNews };
 }
 
 /* ============================== MOCK ============================== */
@@ -108,23 +125,32 @@ async function enrichWithLiveData(data: AppData): Promise<AppData> {
 class MockStore implements Store {
   portfolio: Position[] = structuredClone(mockPortfolio);
   watchlist: WatchItem[] = structuredClone(mockWatchlist);
+  fundamentals: Fundamentals[] = structuredClone(mockFundamentals);
   transactions: Transaction[] = structuredClone(mockTransactions);
   config: AppConfig = structuredClone(mockConfig);
   cache: AICacheRow[] = [];
 
-  async loadAll(): Promise<AppData> {
+  async upsertFundamentals(rows: Fundamentals[]): Promise<void> {
+    const map = new Map(this.fundamentals.map((f) => [f.ticker.toUpperCase(), f]));
+    for (const r of rows) map.set(r.ticker.toUpperCase(), r);
+    this.fundamentals = [...map.values()];
+  }
+  async loadAll(forceRefresh = false): Promise<AppData> {
     const base = structuredClone({
       portfolio: this.portfolio,
       watchlist: this.watchlist,
       marketdata: mockMarketData,
-      fundamentals: mockFundamentals,
+      fundamentals: this.fundamentals,
       news: mockNews,
       transactions: this.transactions,
       config: this.config,
       mock: true,
       sync: getDataMode(),
     });
-    return enrichWithLiveData(base);
+    return enrichWithLiveData(base, {
+      forceRefresh,
+      persistFa: (rows) => this.upsertFundamentals(rows),
+    });
   }
   async loadScreener(): Promise<{ pool: ScreenerRow[]; marketdata: MarketData[] }> {
     const pool = structuredClone(mockScreener);
@@ -220,7 +246,7 @@ const SPECS = {
   Portfolio: [["id", "s"], ["ticker", "s"], ["asset_type", "s"], ["strategy", "s"], ["exchange", "s"], ["buy_date", "d"], ["avg_price", "n"], ["qty", "n"], ["stop_loss", "nn"], ["target_price", "nn"], ["thesis", "s"], ["status", "s"]],
   Watchlist: [["ticker", "s"], ["strategy", "s"], ["buy_zone_low", "n"], ["buy_zone_high", "n"], ["notes", "s"], ["added_date", "d"]],
   MarketData: [["ticker", "s"], ["price", "nn"], ["change_pct", "nn"], ["volume", "nn"], ["avg_vol_20", "nn"], ["ma20", "nn"], ["ma50", "nn"], ["ma200", "nn"], ["rsi14", "nn"], ["macd", "nn"], ["atr14", "nn"], ["updated_at", "s"]],
-  Fundamentals: [["ticker", "s"], ["period", "s"], ["cfo", "nn"], ["net_profit", "nn"], ["cfo_to_profit", "nn"], ["roe", "nn"], ["debt_to_equity", "nn"], ["pe", "nn"], ["pe_5y_avg", "nn"], ["pb", "nn"], ["div_yield", "nn"]],
+  Fundamentals: [["ticker", "s"], ["period", "s"], ["cfo", "nn"], ["net_profit", "nn"], ["cfo_to_profit", "nn"], ["roe", "nn"], ["debt_to_equity", "nn"], ["pe", "nn"], ["pe_5y_avg", "nn"], ["pb", "nn"], ["div_yield", "nn"], ["npl", "nn"], ["updated_at", "s"]],
   News_Macro: [["published_at", "s"], ["source", "s"], ["title", "s"], ["related_tickers", "list"], ["url", "s"], ["category", "s"]],
   Transactions: [["id", "s"], ["ticker", "s"], ["strategy", "s"], ["action", "s"], ["date", "d"], ["price", "n"], ["qty", "n"], ["pnl_vnd", "nn"], ["pnl_pct", "nn"], ["reason", "s"]],
   ScreenerPool: [["ticker", "s"], ["sector_type", "s"], ["name", "s"], ["roe", "nn"], ["cfo_to_profit", "nn"], ["debt_to_equity", "nn"], ["pe", "nn"], ["pe_5y_avg", "nn"], ["pb", "nn"], ["pb_5y_avg", "nn"], ["npl", "nn"], ["profit_growth", "nn"], ["updated_at", "s"]],
@@ -413,7 +439,36 @@ class GoogleStore implements Store {
     await this.writeRange(`Portfolio!A${row}`, [objToRow(SPECS.Portfolio, updated)]);
     return updated;
   }
-  async loadAll(): Promise<AppData> {
+  async upsertFundamentals(rows: Fundamentals[]): Promise<void> {
+    if (rows.length === 0) return;
+    await this.ready();
+    const existing = await this.read("Fundamentals!A2:A");
+    const rowByTicker = new Map<string, number>();
+    existing.forEach((r, idx) => {
+      const t = String(r[0] ?? "").trim().toUpperCase();
+      if (t) rowByTicker.set(t, idx + 2);
+    });
+    const toAppend: (string | number)[][] = [];
+    for (const item of rows) {
+      const rowData = objToRow(SPECS.Fundamentals, item);
+      const hit = rowByTicker.get(item.ticker.toUpperCase());
+      if (hit) {
+        await this.writeRange(`Fundamentals!A${hit}:M${hit}`, [rowData]);
+      } else {
+        toAppend.push(rowData);
+      }
+    }
+    if (toAppend.length > 0) {
+      await this.api.spreadsheets.values.append({
+        spreadsheetId: this.id,
+        range: "Fundamentals!A1",
+        valueInputOption: "RAW",
+        insertDataOption: "INSERT_ROWS",
+        requestBody: { values: toAppend },
+      });
+    }
+  }
+  async loadAll(forceRefresh = false): Promise<AppData> {
     await this.ready();
     const [portfolio, watchlist, marketdata, fundamentals, news, transactions, config] = await Promise.all([
       this.readTab<Position>("Portfolio"),
@@ -425,7 +480,10 @@ class GoogleStore implements Store {
       this.readConfig(),
     ]);
     news.sort((a, b) => b.published_at.localeCompare(a.published_at));
-    return enrichWithLiveData({ portfolio, watchlist, marketdata, fundamentals, news: news.slice(0, 200), transactions, config, mock: false, sync: { mode: "sheets" } });
+    return enrichWithLiveData(
+      { portfolio, watchlist, marketdata, fundamentals, news: news.slice(0, 200), transactions, config, mock: false, sync: { mode: "sheets" } },
+      { forceRefresh, persistFa: (rows) => this.upsertFundamentals(rows) },
+    );
   }
   async upsertPosition(p: Omit<Position, "id"> & { id?: string }): Promise<Position> {
     await this.ready();

@@ -12,7 +12,7 @@ export default async (req: Request): Promise<Response> => {
 
     if (req.method === "GET") {
       const resource = url.searchParams.get("resource") ?? "all";
-      if (resource === "all") return json(await store.loadAll());
+      if (resource === "all") return json(await store.loadAll(url.searchParams.get("refresh") === "1"));
       if (resource === "screener") {
         return json(await store.loadScreener());
       }

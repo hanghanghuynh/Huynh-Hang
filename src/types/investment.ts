@@ -62,6 +62,26 @@ export interface Fundamentals {
   pe_5y_avg: number | null;
   pb: number | null;
   div_yield: number | null; // %
+  npl?: number | null; // % nợ xấu (Ngân hàng)
+  updated_at?: string; // ISO timestamp đồng bộ tự động
+}
+
+export type FaValuationLabel = "Rẻ" | "Hợp lý" | "Đắt" | "Chưa đủ dữ liệu";
+export type FaRecommendation =
+  | "Tích sản tốt"
+  | "Nắm giữ"
+  | "Cảnh báo định giá cao"
+  | "Gãy FA cần hạ tỷ trọng"
+  | "Thiếu dữ liệu FA";
+
+export interface FaAssessment {
+  score: number;
+  is_bank: boolean;
+  valuation: FaValuationLabel;
+  cashflow_quality: string;
+  leverage_risk: string;
+  recommendation: FaRecommendation;
+  summary: string;
 }
 
 /** Tab `News_Macro` */

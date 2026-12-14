@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, MinusCircle, Sparkles, XCircle } from "lucide-react";
 import { api } from "../api/client";
-import { faChecks, isMaterialSignal, taChecks, type Check } from "../core/ruleEngine";
+import { evaluateFundamentals, faChecks, isMaterialSignal, taChecks, type Check } from "../core/ruleEngine";
+import { sectorOf } from "../data/sectors";
 import { fmtNum, fmtVnd, STATUS_STYLE } from "../lib/format";
 import { buildAiPayload, newsFor, type Model } from "../lib/model";
-import type { AIAnalysisResponse, StatusColor } from "../types/investment";
+import type { AIAnalysisResponse, FaRecommendation, StatusColor } from "../types/investment";
 import CandleChart from "./CandleChart";
+
+const FA_REC_STYLE: Record<FaRecommendation, string> = {
+  "Tích sản tốt": "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+  "Nắm giữ": "bg-sky-500/20 text-sky-300 border-sky-500/40",
+  "Cảnh báo định giá cao": "bg-amber-500/20 text-amber-300 border-amber-500/40",
+  "Gãy FA cần hạ tỷ trọng": "bg-rose-500/20 text-rose-300 border-rose-500/40",
+  "Thiếu dữ liệu FA": "bg-slate-600/30 text-slate-300 border-slate-500/40",
+};
 
 function CheckList({ title, checks }: { title: string; checks: Check[] }) {
   return (
@@ -34,6 +43,8 @@ export default function EvidenceCard({ model, ticker, autoAi }: { model: Model; 
   const wr = model.watchRows.find((w) => w.item.ticker === ticker);
   const market = model.marketBy[ticker];
   const fa = model.faBy[ticker];
+  const isBank = sectorOf(ticker) === "Ngân hàng";
+  const faEval = evaluateFundamentals(fa, isBank);
   const news = newsFor(model, ticker, 4);
   const status: StatusColor | null = pr?.ev.status ?? null;
 
@@ -70,7 +81,26 @@ export default function EvidenceCard({ model, ticker, autoAi }: { model: Model; 
       {pr?.ev.status === "RED" && <div className="mb-3 rounded-xl bg-rose-600 p-3 text-sm font-bold text-white" role="alert">🚨 {pr.ev.action}</div>}
 
       <div className="space-y-4">
-        <section><CheckList title="① Chỉ số cơ bản (FA)" checks={faChecks(fa)} />{!fa && <p className="mt-1 text-xs text-slate-500">Chưa có dữ liệu FA cho mã này.</p>}</section>
+        <section className="space-y-2">
+          <CheckList title={`① Chỉ số cơ bản (FA)${fa?.period ? ` · ${fa.period}` : ""}`} checks={faChecks(fa, isBank)} />
+          {fa ? (
+            <div className="rounded-xl border border-ink-600 bg-ink-900/80 p-2.5 text-xs space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-200">Đánh giá FA ({faEval.score}/100 điểm)</span>
+                <span className={`rounded-full border px-2 py-0.5 text-[11px] font-bold ${FA_REC_STYLE[faEval.recommendation]}`}>
+                  {faEval.recommendation}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[11px] text-slate-300">
+                <span className="rounded bg-ink-800 px-2 py-0.5">Định giá: <b>{faEval.valuation}</b></span>
+                <span className="rounded bg-ink-800 px-2 py-0.5">Dòng tiền: <b>{faEval.cashflow_quality}</b></span>
+                <span className="rounded bg-ink-800 px-2 py-0.5">{isBank ? "Nợ xấu" : "Đòn bẩy"}: <b>{faEval.leverage_risk}</b></span>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">Chưa có dữ liệu FA cho mã này.</p>
+          )}
+        </section>
         <section className="space-y-2">
           <CheckList title="② Tín hiệu kỹ thuật (TA)" checks={taChecks(market)} />
           <CandleChart

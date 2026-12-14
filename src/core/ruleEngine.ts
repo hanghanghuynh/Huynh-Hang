@@ -12,6 +12,9 @@ import type {
   AveragingScenario,
   Candle,
   Evaluation,
+  FaAssessment,
+  FaRecommendation,
+  FaValuationLabel,
   Fundamentals,
   MarketData,
   MarketRegime,
@@ -548,21 +551,115 @@ export interface Check {
   pass: boolean | null;
 }
 
-export function faChecks(f: Fundamentals | null | undefined): Check[] {
+export function faChecks(f: Fundamentals | null | undefined, isBank = false): Check[] {
   const v = (x: number | null | undefined) => (isNum(x) ? x : null);
   const cfo = v(f?.cfo_to_profit);
   const roe = v(f?.roe);
   const de = v(f?.debt_to_equity);
+  const npl = v(f?.npl);
   const pe = v(f?.pe);
   const peAvg = v(f?.pe_5y_avg);
   return [
     { key: "cfo_to_profit", label: "CFO/LNST", value: cfo, rule: `≥ ${THRESHOLDS.ltMinCfoToProfit}`, pass: cfo === null ? null : cfo >= THRESHOLDS.ltMinCfoToProfit },
     { key: "roe", label: "ROE (%)", value: roe, rule: `≥ ${THRESHOLDS.ltMinRoe}`, pass: roe === null ? null : roe >= THRESHOLDS.ltMinRoe },
-    { key: "debt_to_equity", label: "Nợ/Vốn chủ", value: de, rule: `≤ ${THRESHOLDS.ltMaxDebtToEquity}`, pass: de === null ? null : de <= THRESHOLDS.ltMaxDebtToEquity },
+    isBank
+      ? { key: "npl", label: "Nợ xấu NPL (%)", value: npl, rule: "< 2", pass: npl === null ? null : npl < 2 }
+      : { key: "debt_to_equity", label: "Nợ/Vốn chủ", value: de, rule: `≤ ${THRESHOLDS.ltMaxDebtToEquity}`, pass: de === null ? null : de <= THRESHOLDS.ltMaxDebtToEquity },
     { key: "pe", label: "P/E", value: pe, rule: `≤ ${THRESHOLDS.ltExpensivePeRatio}x TB 5 năm${peAvg !== null ? ` (${round(peAvg * THRESHOLDS.ltExpensivePeRatio)})` : ""}`, pass: pe === null || peAvg === null ? null : pe <= peAvg * THRESHOLDS.ltExpensivePeRatio },
     { key: "pb", label: "P/B", value: v(f?.pb), rule: "tham khảo", pass: null },
     { key: "div_yield", label: "Cổ tức (%)", value: v(f?.div_yield), rule: "tham khảo", pass: null },
   ];
+}
+
+/** Chấm điểm sức khỏe doanh nghiệp & xuất khuyến nghị định lượng từ dữ liệu FA. */
+export function evaluateFundamentals(f: Fundamentals | null | undefined, isBankHint = false): FaAssessment {
+  const v = (x: number | null | undefined) => (isNum(x) ? x : null);
+  const isBank = isBankHint || (v(f?.npl) !== null && (f?.npl ?? 0) > 0);
+  if (!f || [f.roe, f.cfo_to_profit, f.pe, f.pb, f.debt_to_equity, f.npl].every((x) => !isNum(x))) {
+    return {
+      score: 0,
+      is_bank: isBank,
+      valuation: "Chưa đủ dữ liệu",
+      cashflow_quality: "Chưa có dữ liệu",
+      leverage_risk: "Chưa có dữ liệu",
+      recommendation: "Thiếu dữ liệu FA",
+      summary: "Chưa có dữ liệu cơ bản (FA) để chấm điểm.",
+    };
+  }
+
+  const roe = v(f.roe);
+  const cfo = v(f.cfo_to_profit);
+  const de = v(f.debt_to_equity);
+  const npl = v(f.npl);
+  const pe = v(f.pe);
+  const peAvg = v(f.pe_5y_avg);
+  const pb = v(f.pb);
+
+  let valuation: FaValuationLabel = "Chưa đủ dữ liệu";
+  if (pe !== null && peAvg !== null && peAvg > 0) {
+    valuation = pe < peAvg * 0.85 ? "Rẻ" : pe > peAvg * THRESHOLDS.ltExpensivePeRatio ? "Đắt" : "Hợp lý";
+  } else if (pb !== null && pb > 0) {
+    valuation = pb < 1.3 ? "Rẻ" : pb > 3.0 ? "Đắt" : "Hợp lý";
+  }
+
+  const cashflow_quality =
+    cfo === null
+      ? "Chưa có dữ liệu"
+      : cfo >= 1
+        ? `Tốt (CFO/LNST = ${fmt(cfo)})`
+        : cfo >= THRESHOLDS.ltMinCfoToProfit
+          ? `Đạt chuẩn (${fmt(cfo)} ≥ 0,8)`
+          : `Yếu (${fmt(cfo)} < 0,8)`;
+
+  const leverage_risk = isBank
+    ? npl === null
+      ? "Chưa có dữ liệu NPL"
+      : npl < 1.5
+        ? `An toàn (NPL ${fmt(npl)}%)`
+        : npl < 2
+          ? `Kiểm soát (NPL ${fmt(npl)}%)`
+          : `Rủi ro (NPL ${fmt(npl)}% ≥ 2%)`
+    : de === null
+      ? "Chưa có dữ liệu"
+      : de <= 1
+        ? `An toàn (Nợ/VCSH ${fmt(de)})`
+        : de <= THRESHOLDS.ltMaxDebtToEquity
+          ? `Trung bình (${fmt(de)} ≤ 2)`
+          : `Cao (${fmt(de)} > 2)`;
+
+  let score = 0;
+  if (roe !== null) score += roe >= 15 ? 30 : roe >= THRESHOLDS.ltMinRoe ? 20 : roe >= THRESHOLDS.ltCriticalRoe ? 10 : 0;
+  if (cfo !== null) score += cfo >= 1 ? 30 : cfo >= THRESHOLDS.ltMinCfoToProfit ? 22 : 5;
+  if (isBank) {
+    if (npl !== null) score += npl < 1.5 ? 20 : npl < 2 ? 14 : 0;
+  } else if (de !== null) {
+    score += de <= 1 ? 20 : de <= THRESHOLDS.ltMaxDebtToEquity ? 12 : 0;
+  }
+  if (valuation === "Rẻ") score += 20;
+  else if (valuation === "Hợp lý") score += 15;
+  else if (valuation === "Đắt") score += 5;
+
+  const faBroken =
+    (roe !== null && roe < THRESHOLDS.ltCriticalRoe) ||
+    (!isBank && cfo !== null && cfo < THRESHOLDS.ltMinCfoToProfit) ||
+    (!isBank && de !== null && de > THRESHOLDS.ltCriticalDebt) ||
+    (isBank && npl !== null && npl >= 3);
+
+  let recommendation: FaRecommendation;
+  if (faBroken) recommendation = "Gãy FA cần hạ tỷ trọng";
+  else if (valuation === "Đắt") recommendation = "Cảnh báo định giá cao";
+  else if (score >= 70) recommendation = "Tích sản tốt";
+  else recommendation = "Nắm giữ";
+
+  return {
+    score,
+    is_bank: isBank,
+    valuation,
+    cashflow_quality,
+    leverage_risk,
+    recommendation,
+    summary: `Điểm FA ${score}/100 · Định giá: ${valuation} · Dòng tiền: ${cashflow_quality} · Đòn bẩy: ${leverage_risk} → ${recommendation}.`,
+  };
 }
 
 export function taChecks(m: MarketData | null | undefined): Check[] {
